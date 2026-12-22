@@ -320,6 +320,7 @@ export class SdkRunner implements AgentRunner {
     const recorded: RecordedToolCall[] = [];
     const toolUseNames = new Map<string, string>();
     const toolUseInputs = new Map<string, Record<string, unknown>>();
+    const assistantTextParts: string[] = [];
     let finalText = "";
 
     callbacks.onThinking?.("...");
@@ -548,9 +549,10 @@ export class SdkRunner implements AgentRunner {
         }
 
         const content = (msg as { message?: { content?: unknown[] } }).message?.content ?? [];
+        const turnTexts: string[] = [];
         for (const block of content as Array<Record<string, unknown>>) {
           if (block.type === "text" && typeof block.text === "string") {
-            finalText = block.text;
+            if (block.text.trim()) turnTexts.push(block.text);
           } else if (block.type === "tool_use") {
             const id = String(block.id);
             const rawName = String(block.name);
@@ -564,6 +566,10 @@ export class SdkRunner implements AgentRunner {
             recordToolUse(sdkRecord, id, name, input);
             callbacks.onToolCall(name, input);
           }
+        }
+        if (turnTexts.length > 0) {
+          assistantTextParts.push(turnTexts.join("\n"));
+          finalText = assistantTextParts.join("\n\n");
         }
         continue;
       }
@@ -625,7 +631,14 @@ export class SdkRunner implements AgentRunner {
         }
 
         if (r.subtype === "success" && typeof r.result === "string" && r.result) {
-          finalText = r.result;
+          if (assistantTextParts.length > 1) {
+            const lastPart = assistantTextParts[assistantTextParts.length - 1];
+            finalText = lastPart === r.result
+              ? assistantTextParts.join("\n\n")
+              : `${assistantTextParts.slice(0, -1).join("\n\n")}\n\n${r.result}`;
+          } else {
+            finalText = r.result;
+          }
         }
 
         // 飞行记录：exit 判定 —— "正常完成" vs "模型自主放弃" vs "max_turns 截断"

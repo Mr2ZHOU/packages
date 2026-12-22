@@ -47,6 +47,31 @@ test("steering waits until tool results are recorded and is acknowledged once", 
   assert.equal(requests[1]!.at(-1)?.content, "after tool"); assert.deepEqual(box.acknowledgements, [["1"]]);
 });
 
+test("preserves earlier round text when a tool call is followed by a short closing message", async () => {
+  const runner = new OpenAiRunner("http://localhost:1", "mock");
+  const client = runner as unknown as { client: { chat: { completions: { create: () => Promise<unknown> } } } };
+  let round = 0;
+  client.client.chat.completions.create = async () => {
+    round++;
+    return (async function* () {
+      if (round === 1) {
+        yield { choices: [{ delta: { content: "## 结论\n\n根因是 CPU 饱和。", tool_calls: [{ index: 0, id: "call-mem", type: "function", function: { name: "memory_propose", arguments: "{}" } }] }, finish_reason: "tool_calls" }] };
+      } else {
+        yield { choices: [{ delta: { content: "复验结论已存入角色记忆。" }, finish_reason: "stop" }] };
+      }
+    })();
+  };
+  const result = await runner.run({
+    system: "system",
+    messages: [{ role: "user", content: "分析" }],
+    tools: [{ name: "memory_propose", description: "save", inputSchema: { type: "object", properties: {}, required: [] }, execute: async () => ({ success: true, data: { action: "proposed" } }) }],
+    callbacks,
+    maxRounds: 5,
+    maxContextTokens: 10000,
+  });
+  assert.equal(result.finalText, "## 结论\n\n根因是 CPU 饱和。\n\n复验结论已存入角色记忆。");
+});
+
 test("reserved steering is released when model request fails", async () => {
   const runner = new OpenAiRunner("http://localhost:1", "mock"), box = mailbox(); box.submit("pending");
   const client = runner as unknown as { client: { chat: { completions: { create: () => Promise<unknown> } } } };

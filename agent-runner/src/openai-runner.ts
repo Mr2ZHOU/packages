@@ -335,6 +335,7 @@ export class OpenAiRunner implements AgentRunner {
 
     const recorded: RecordedToolCall[] = [];
     let finalText = "";
+    let previousRoundHadTools = false;
     let completed = false;
     let outputLimited = false;
     let calibrationFactor = 1;
@@ -741,9 +742,14 @@ export class OpenAiRunner implements AgentRunner {
       }
 
       if (signal?.aborted) break;
-      if (roundText) finalText = roundText;
+      if (roundText) {
+        finalText = previousRoundHadTools && finalText.trim().length > 0
+          ? `${finalText}\n\n${roundText}`
+          : roundText;
+      }
 
       const toolCalls = [...pending.values()].filter((p) => p.name);
+      previousRoundHadTools = toolCalls.length > 0;
       if (finishReason === "length" && pending.size > 0) {
         const message = this.modelInfo?.providerManagedOutput
           ? "模型服务因长度限制中断生成，未执行当前批次的工具调用。"
