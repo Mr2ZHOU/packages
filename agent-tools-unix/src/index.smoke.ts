@@ -1,0 +1,10 @@
+import { createRemoteUnixEnvironment, createUnixEnvironment, normalizeUnixPath } from "./index.js";
+const noop = { run: async () => ({ success: true, output: "", exitCode: 0, signal: null, timedOut: false, idleTimedOut: false, progressFooter: "" }), runScript: async () => ({ success: true, output: "", exitCode: 0, signal: null, timedOut: false, idleTimedOut: false, progressFooter: "" }), kind: "bash" as const };
+const ops = { readFile: async () => ({ content: "", size: 0, lines: 0, encoding: "utf-8", truncated: false }), writeFile: async () => ({ path: "", bytes: 0 }), editFile: async () => ({ path: "", replacements: 0 }), listDir: async () => ({ path: "", entries: [] }) };
+const search = { grep: async () => ({ matches: [], total: 0, offset: 0, hasMore: false, truncated: false, engine: "local" as const }), glob: async () => ({ files: [], total: 0, offset: 0, hasMore: false, truncated: false, engine: "local" as const }) };
+if (createUnixEnvironment({ id: "unix", shell: noop, file: ops, search }).platform !== "unix") throw new Error("unix environment mismatch");
+if (normalizeUnixPath("/work\\file.ts") !== "/work/file.ts") throw new Error("unix path mismatch");
+const remote = createRemoteUnixEnvironment({ id: "remote", shell: noop, file: ops, search });
+if (remote.kind !== "ssh" || remote.platform !== "unix") throw new Error("remote unix environment mismatch");
+const result = await (await import("./shell.js")).unixShellExecutor.run("printf unix-ok", 3000, 1000);
+if (!result.success || result.output !== "unix-ok") throw new Error(`unix shell execution failed: ${result.output}`);

@@ -1,0 +1,58 @@
+{
+  "extends": "../tsconfig.base.json",
+  "compilerOptions": {
+    "composite": true,
+    "outDir": "./dist",
+    "rootDir": "./src",
+    "declaration": true,
+    "declarationMap": true,
+    "sourceMap": true,
+    "types": [
+      "node"
+    ]
+  },
+  "include": [
+    "src/**/*"
+  ],
+  "references": [
+    {
+      "path": "../agent-tools-core"
+    },
+    {
+      "path": "../agent-transport"
+    },
+    {
+      "path": "../transport-contract"
+    },
+    {
+      "path": "../agent-secrets"
+    },
+    {
+      "path": "../agent-models"
+    },
+    {
+      "path": "../agent-observability"
+    },
+    {
+      "path": "../agent-knowledge"
+    },
+    {
+      "path": "../agent-memory"
+    },
+    {
+      "path": "../agent-media"
+    },
+    {
+      "path": "../agent-connectors"
+    },
+    {
+      "path": "../agent-tools-unix"
+    },
+    {
+      "path": "../agent-tools-windows"
+    },
+    {
+      "path": "../agent-security"
+    }
+  ]
+}

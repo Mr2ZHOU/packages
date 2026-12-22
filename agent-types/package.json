@@ -1,0 +1,28 @@
+{
+  "name": "@zero/agent-types",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./src/*": {
+      "types": "./src/*",
+      "import": "./src/*"
+    }
+  },
+  "files": ["dist", "src"],
+  "scripts": {
+    "build": "tsc -b",
+    "test": "npm run build && node dist/index.smoke.js",
+    "clean": "rm -rf dist .tsbuildinfo"
+  },
+  "dependencies": { "@zero/agent-security": "file:../agent-security" },
+  "devDependencies": {
+    "typescript": "^5.8.0"
+  }
+}

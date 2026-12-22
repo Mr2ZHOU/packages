@@ -1,0 +1,10 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "composite": false,
+    "outDir": "./dist-smoke",
+    "types": ["node"]
+  },
+  "include": ["src/**/*.smoke.ts"],
+  "exclude": []
+}

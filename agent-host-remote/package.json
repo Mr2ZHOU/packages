@@ -1,0 +1,33 @@
+{
+  "name": "@zero/agent-host-remote",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" },
+    "./host": { "types": "./dist/remote-host.d.ts", "import": "./dist/remote-host.js" },
+    "./deployer": { "types": "./dist/deployer.d.ts", "import": "./dist/deployer.js" }
+  },
+  "files": ["dist", "src"],
+  "scripts": {
+    "build": "tsc -b",
+    "test": "npm run build && node dist/index.smoke.js",
+    "clean": "rm -rf dist .tsbuildinfo"
+  },
+  "dependencies": {
+    "@zero/agent-host-core": "file:../agent-host-core",
+    "@zero/agent-transport": "file:../agent-transport",
+    "@zero/agent-config": "file:../agent-config",
+    "@zero/agent-secrets": "file:../agent-secrets",
+    "@zero/proxy-agent": "file:../proxy-agent",
+    "@zero/agent-tools-core": "file:../agent-tools-core",
+    "@zero/agent-tools-unix": "file:../agent-tools-unix",
+    "ssh2": "^1.17.0"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.0",
+    "@types/ssh2": "^1.15.5"
+  }
+}

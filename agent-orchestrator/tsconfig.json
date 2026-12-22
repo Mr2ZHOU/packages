@@ -1,0 +1,15 @@
+{
+  "extends": "../tsconfig.base.json",
+  "compilerOptions": {
+    "composite": true,
+    "outDir": "./dist",
+    "rootDir": "./src",
+    "declaration": true,
+    "declarationMap": true,
+    "sourceMap": true,
+    "types": ["node"]
+  },
+  "include": ["src/**/*"],
+  "exclude": ["node_modules", "dist", "src/platform-tool-routing.smoke.ts", "src/**/__test__/orchestrator-heartbeat.test.ts", "src/tools/__test__/**"],
+  "references": [{ "path": "../agent-types" }, { "path": "../agent-security" }]
+}

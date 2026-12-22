@@ -1,0 +1,33 @@
+{
+  "name": "@zero/agent-tools-core",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./pty-mock": {
+      "types": "./dist/pty-mock.d.ts",
+      "import": "./dist/pty-mock.js"
+    }
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "scripts": {
+    "build": "tsc -b",
+    "test": "npm run build && node dist/index.smoke.js",
+    "clean": "rm -rf dist .tsbuildinfo"
+  },
+  "dependencies": {
+    "@zero/agent-types": "*"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.0"
+  }
+}

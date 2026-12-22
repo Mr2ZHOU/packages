@@ -1,0 +1,30 @@
+{
+  "files": [],
+  "references": [
+    { "path": "./agent-ask-user" },
+    { "path": "./agent-config" },
+    { "path": "./agent-connectors" },
+    { "path": "./agent-host-core" },
+    { "path": "./agent-host-remote" },
+    { "path": "./agent-knowledge" },
+    { "path": "./agent-mcp" },
+    { "path": "./agent-media" },
+    { "path": "./agent-memory" },
+    { "path": "./agent-models" },
+    { "path": "./agent-observability" },
+    { "path": "./agent-orchestrator" },
+    { "path": "./agent-runner" },
+    { "path": "./agent-runtime" },
+    { "path": "./agent-secrets" },
+    { "path": "./agent-security" },
+    { "path": "./agent-tools" },
+    { "path": "./agent-tools-core" },
+    { "path": "./agent-tools-unix" },
+    { "path": "./agent-tools-windows" },
+    { "path": "./agent-transport" },
+    { "path": "./agent-transport-ipc" },
+    { "path": "./agent-types" },
+    { "path": "./proxy-agent" },
+    { "path": "./transport-contract" }
+  ]
+}

@@ -1,0 +1,38 @@
+{
+  "name": "@zero/agent-observability",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./stats": {
+      "types": "./dist/stats.d.ts",
+      "import": "./dist/stats.js"
+    },
+    "./runtime-bridge": {
+      "types": "./dist/runtime-bridge.d.ts",
+      "import": "./dist/runtime-bridge.js"
+    },
+    "./store": {
+      "types": "./dist/default-store.d.ts",
+      "import": "./dist/default-store.js"
+    }
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "scripts": {
+    "build": "tsc -b",
+    "test": "npm run build && node dist/index.smoke.js",
+    "clean": "rm -rf dist .tsbuildinfo"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.0"
+  }
+}

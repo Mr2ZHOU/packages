@@ -1,0 +1,48 @@
+{
+  "name": "@zero/agent-tools",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "require": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./file-ops": {
+      "types": "./dist/file-ops.d.ts",
+      "import": "./dist/file-ops.js",
+      "require": "./dist/file-ops.js",
+      "default": "./dist/file-ops.js"
+    }
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "scripts": {
+    "build": "tsc -b",
+    "test": "npm run build",
+    "clean": "rm -rf dist .tsbuildinfo"
+  },
+  "dependencies": {
+    "@zero/agent-types": "*",
+    "@zero/agent-observability": "*",
+    "@zero/agent-tools-unix": "file:../agent-tools-unix",
+    "@zero/agent-tools-windows": "file:../agent-tools-windows",
+    "@mozilla/readability": "^0.6.0",
+    "@octokit/rest": "^21.0.0",
+    "@vscode/ripgrep": "^1.18.0",
+    "linkedom": "^0.18.12",
+    "ssh2": "^1.17.0",
+    "yaml": "^2.8.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/ssh2": "^1.15.5",
+    "typescript": "^5.8.0"
+  }
+}

@@ -1,0 +1,37 @@
+{
+  "name": "@zero/agent-runner",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "scripts": {
+    "build": "tsc -b",
+    "build:test": "tsc -b tsconfig.test.json",
+    "test": "npm run build && npm run build:test && node --test dist/request-budget.test.js dist/__test__/*.test.js src/__test__/longlived.test.mjs",
+    "clean": "rm -rf dist .tsbuildinfo"
+  },
+  "dependencies": {
+    "@anthropic-ai/claude-agent-sdk": "^0.3.185",
+    "@zero/agent-mcp": "file:../agent-mcp",
+    "@zero/agent-models": "file:../agent-models",
+    "@zero/agent-security": "file:../agent-security",
+    "@zero/agent-types": "*",
+    "@zero/agent-observability": "*",
+    "openai": "^6.36.0",
+    "zod": "^4.4.3"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.0"
+  }
+}

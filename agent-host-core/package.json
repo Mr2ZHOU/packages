@@ -1,0 +1,42 @@
+{
+  "name": "@zero/agent-host-core",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "scripts": {
+    "build": "tsc -b",
+    "test": "npm run build && node dist/index.smoke.js",
+    "clean": "rm -rf dist .tsbuildinfo"
+  },
+  "dependencies": {
+    "@zero/agent-tools-core": "file:../agent-tools-core",
+    "@zero/agent-transport": "file:../agent-transport",
+    "@zero/transport-contract": "file:../transport-contract",
+    "@zero/agent-secrets": "file:../agent-secrets",
+    "@zero/agent-models": "file:../agent-models",
+    "@zero/agent-observability": "file:../agent-observability",
+    "@zero/agent-knowledge": "file:../agent-knowledge",
+    "@zero/agent-memory": "file:../agent-memory",
+    "@zero/agent-media": "file:../agent-media",
+    "@zero/agent-connectors": "file:../agent-connectors",
+    "@zero/agent-tools-unix": "file:../agent-tools-unix",
+    "@zero/agent-tools-windows": "file:../agent-tools-windows",
+    "@zero/agent-security": "file:../agent-security"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.0",
+    "@zero/agent-transport-ipc": "file:../agent-transport-ipc"
+  }
+}

@@ -1,0 +1,10 @@
+import type { DomainHandlers, InvokeHandlerFn, StreamHandlerFn, RequestContext } from "@zero/transport-contract";
+import type { DomainHandlers as LegacyDomain } from "./host-assembly.js";
+import type { InvokeHandlerFn as LegacyInvoke } from "@zero/agent-transport-ipc";
+const invoke: InvokeHandlerFn = async (params) => params;
+const stream: StreamHandlerFn = async function* (_params, signal) { if (!signal.aborted) yield "ok"; };
+const domain: DomainHandlers = { domain: "compatible", invokes: { echo: invoke }, streams: { echo: stream } };
+const legacy: LegacyDomain = domain;
+const legacyInvoke: LegacyInvoke = invoke;
+const context: RequestContext = { requestId: "r", clientId: "c", signal: new AbortController().signal };
+void [legacy, legacyInvoke, context];
