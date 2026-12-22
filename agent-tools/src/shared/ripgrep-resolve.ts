@@ -51,10 +51,20 @@ function findRgUnderCursorServer(base: string, depth = 0): string | null {
   return null;
 }
 
+function isInsideAsar(p: string): boolean {
+  return /\.asar[\\/]/i.test(p) && !/\.asar\.unpacked[\\/]/i.test(p);
+}
+
+function unwrapAsarPath(p: string): string {
+  return p.replace(/\.asar([\\/])/i, ".asar.unpacked$1");
+}
+
 function tryStatFile(p: string): string | null {
+  const candidate = isInsideAsar(p) ? unwrapAsarPath(p) : p;
+  if (isInsideAsar(candidate)) return null;
   try {
-    const st = statSync(p);
-    if (st.isFile()) return p;
+    const st = statSync(candidate);
+    if (st.isFile()) return candidate;
   } catch {
     /* ignore */
   }
@@ -121,7 +131,9 @@ function collectInstallCandidates(rgName: string): string[] {
     candidates.push(path.join(home, ".cursor-server", "bin", rgName));
   }
 
+  const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
   const appRoots = [
+    resourcesPath ? path.join(resourcesPath, "app.asar.unpacked") : undefined,
     process.env.VSCODE_AGENT_FOLDER,
     process.env.CURSOR_AGENT_FOLDER,
     process.env.VSCODE_CWD,
