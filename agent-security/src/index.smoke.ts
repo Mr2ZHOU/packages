@@ -12,6 +12,8 @@ import {
   RESEARCH_BROWSER_RISK_PROFILE,
   isReadonlyBrowserActions,
   isReadonlyBrowserEval,
+  type ApprovalMemory,
+  type ApprovalScope,
   type PolicyAuditRecord,
   type PolicyRequest,
   type WorkspaceScope,
@@ -275,6 +277,164 @@ async function testRiskProfilesAndBrowserClassifiers(): Promise<void> {
   assert.equal(critApproval.hardGate, true);
 }
 
+async function testConcurrentFromMemoryNoCrossTalk(): Promise<void> {
+  // 模拟跨 async 边界乱序完成：Worker A（命中）先返回或后返回均不得污染 Worker B（未命中）
+  const delayedMemory: ApprovalMemory = {
+    async lookup(operation: string, target: string, approvalScope?: string | ApprovalScope): Promise<boolean> {
+      const workerId = typeof approvalScope === "object" ? approvalScope?.workerId : undefined;
+      if (workerId === "worker-hit") {
+        await new Promise((r) => setTimeout(r, 30));
+        return operation === "shell" && target === "npm test";
+      }
+      await new Promise((r) => setTimeout(r, 5));
+      return false;
+    },
+    async record(): Promise<void> {},
+  };
+
+  const engine = new DefaultPolicyEngine({
+    approvalMemory: delayedMemory,
+    approvalMode: "risk-based",
+  });
+
+  // 并发 20 组交错请求，确保高并发下 fromMemory 严格按调用栈返回且审计记录无串扰
+  const pairs = Array.from({ length: 10 }, (_, idx) => {
+    const hitReq = req({
+      domain: "approval",
+      action: "shell",
+      target: "npm test",
+      risk: "medium",
+      context: { sessionId: "s1", swarmId: "sw1", workerId: "worker-hit", workspaceRoot: "/repoA", seq: idx },
+    });
+    const missReq = req({
+      domain: "approval",
+      action: "shell",
+      target: "npm test",
+      risk: "medium",
+      context: { sessionId: "s1", swarmId: "sw1", workerId: "worker-miss", workspaceRoot: "/repoA", seq: idx },
+    });
+    return Promise.all([engine.evaluate(hitReq, scope), engine.evaluate(missReq, scope)]);
+  });
+
+  const results = await Promise.all(pairs);
+  for (const [hitRes, missRes] of results) {
+    assert.equal(hitRes.decision, "allow");
+    assert.equal(hitRes.fromMemory, true, "Worker A result must report fromMemory=true");
+    assert.equal(missRes.decision, "prompt");
+    assert.equal(missRes.fromMemory, false, "Worker B result must report fromMemory=false");
+  }
+
+  const auditItems: PolicyAuditRecord[] = [];
+  for await (const rec of engine.audit()) auditItems.push(rec);
+  const hitAudits = auditItems.filter((r) => (r.request.context as { workerId?: string } | undefined)?.workerId === "worker-hit");
+  const missAudits = auditItems.filter((r) => (r.request.context as { workerId?: string } | undefined)?.workerId === "worker-miss");
+  assert.equal(hitAudits.length, 10);
+  assert.equal(missAudits.length, 10);
+  assert.ok(hitAudits.every((r) => r.fromMemory === true), "every hit audit record must have fromMemory=true");
+  assert.ok(missAudits.every((r) => r.fromMemory !== true), "no miss audit record may be tainted with fromMemory=true");
+}
+
+async function testSwarmScopedApprovalMemoryTuple(): Promise<void> {
+  const memory = new InMemoryApprovalMemory("s1");
+
+  // 1. 记录 (s1, sw1, w1, /repoA) 的审批放行
+  const w1RepoA: ApprovalScope = { sessionId: "s1", swarmId: "sw1", workerId: "w1", workspaceRoot: "/repoA" };
+  await memory.record("shell", "npm test", w1RepoA);
+
+  // 同四元组命中（含尾斜杠归一化）
+  assert.equal(await memory.lookup("shell", "npm test", w1RepoA), true);
+  assert.equal(await memory.lookup("shell", "npm test", { ...w1RepoA, workspaceRoot: "/repoA/" }), true);
+
+  // 禁止跨 Worker 越权复用
+  assert.equal(
+    await memory.lookup("shell", "npm test", { sessionId: "s1", swarmId: "sw1", workerId: "w2", workspaceRoot: "/repoA" }),
+    false,
+    "must not leak grant from w1 to w2",
+  );
+  // 禁止跨 Workspace 越权复用
+  assert.equal(
+    await memory.lookup("shell", "npm test", { sessionId: "s1", swarmId: "sw1", workerId: "w1", workspaceRoot: "/repoB" }),
+    false,
+    "must not leak grant across workspaceRoot",
+  );
+  // 禁止跨 Swarm 越权复用
+  assert.equal(
+    await memory.lookup("shell", "npm test", { sessionId: "s1", swarmId: "sw2", workerId: "w1", workspaceRoot: "/repoA" }),
+    false,
+    "must not leak grant across swarmId",
+  );
+  // 禁止跨 Session 越权复用
+  assert.equal(
+    await memory.lookup("shell", "npm test", { sessionId: "s2", swarmId: "sw1", workerId: "w1", workspaceRoot: "/repoA" }),
+    false,
+    "must not leak grant across sessionId",
+  );
+  // 禁止 Worker 级授权泄漏到单 Agent 缺省作用域
+  assert.equal(await memory.lookup("shell", "npm test", "s1"), false);
+  assert.equal(await memory.lookup("shell", "npm test"), false);
+
+  // 2. 单 Agent 缺省调用保持向后兼容，且不泄漏到 Swarm Worker
+  await memory.record("shell", "npm run lint", "s1");
+  assert.equal(await memory.lookup("shell", "npm run lint", "s1"), true);
+  assert.equal(await memory.lookup("shell", "npm run lint"), true);
+  assert.equal(await memory.lookup("shell", "npm run lint", w1RepoA), false);
+
+  // 3. 端到端通过 DefaultPolicyEngine 验证四元组防跨 Worker 越权
+  const engine = new DefaultPolicyEngine({ approvalMemory: memory, approvalMode: "risk-based" });
+  const w1Result = await engine.evaluate(
+    req({
+      domain: "approval",
+      action: "shell",
+      target: "npm test",
+      risk: "medium",
+      context: { sessionId: "s1", swarmId: "sw1", workerId: "w1", workspaceRoot: "/repoA" },
+    }),
+    scope,
+  );
+  assert.equal(w1Result.decision, "allow");
+  assert.equal(w1Result.fromMemory, true);
+
+  const w2Result = await engine.evaluate(
+    req({
+      domain: "approval",
+      action: "shell",
+      target: "npm test",
+      risk: "medium",
+      context: { sessionId: "s1", swarmId: "sw1", workerId: "w2", workspaceRoot: "/repoA" },
+    }),
+    scope,
+  );
+  assert.equal(w2Result.decision, "prompt");
+  assert.equal(w2Result.fromMemory, false);
+
+  // 通过 correlation 透传 swarmId/workerId/worktreePath 也能严格隔离
+  const w1ViaCorr = await engine.evaluate(
+    req({
+      domain: "approval",
+      action: "shell",
+      target: "npm test",
+      risk: "medium",
+      correlation: { track: "tool", id: "c1", swarmId: "sw1", workerId: "w1", worktreePath: "/repoA" },
+    }),
+    scope,
+  );
+  assert.equal(w1ViaCorr.decision, "allow");
+  assert.equal(w1ViaCorr.fromMemory, true);
+
+  const w2ViaCorr = await engine.evaluate(
+    req({
+      domain: "approval",
+      action: "shell",
+      target: "npm test",
+      risk: "medium",
+      correlation: { track: "tool", id: "c2", swarmId: "sw1", workerId: "w2", worktreePath: "/repoA" },
+    }),
+    scope,
+  );
+  assert.equal(w2ViaCorr.decision, "prompt");
+  assert.equal(w2ViaCorr.fromMemory, false);
+}
+
 const tests = [
   testCommandDomain,
   testFileDomain,
@@ -286,6 +446,8 @@ const tests = [
   testAuditChain,
   testContractShape,
   testRiskProfilesAndBrowserClassifiers,
+  testConcurrentFromMemoryNoCrossTalk,
+  testSwarmScopedApprovalMemoryTuple,
 ];
 
 let failed = 0;

@@ -1,8 +1,9 @@
 import type { OrchestratorRole } from "./role-contract.js";
-import type { AskUserBridge, RunnerCallbacks, OrchestrationEvent, RunnerTodoItem } from "@zero/agent-types";
+import type { AskUserBridge, RunnerCallbacks, OrchestrationEvent, RunnerTodoItem, RunOptions, RunnerUsage } from "@zero/agent-types";
 import type { AgentRegistry } from "./agent-registry.js";
 import type { BuildSystemPromptOptions } from "./system-prompt.js";
 import type { TeamLog } from "./team-log.js";
+import type { BudgetAdvisory } from "./token-budget.js";
 
 /** OrchestrationEvent 去掉 depth 后的形态：tools 内部只关心业务字段，depth 由 orchestrator 注入。 */
 export type OrchestrationEventNoDepth = OrchestrationEvent extends infer E
@@ -34,11 +35,19 @@ export interface OrchestrationCtx {
   /** 显式事件发射：替代 `__hook` 反射；可选，便于灰度迁移。depth 由 orchestrator 注入。 */
   emitEvent?: (event: OrchestrationEventNoDepth) => void;
   /**
-   * 读取当前 todo 清单的访问器（由 server 侧注入）。delegate 工具在子任务
-   * 返回后调用它，读到的 currentTodos 是子任务结束时的最终状态（进程级
-   * 全局），据此判断子任务是否提前放弃，并在 summary 追加警告。
+   * 按执行上下文/Worker（agentRunId）隔离读取待办清单的访问器。
+   * 并发 Worker / Swarm 场景优先使用此接口，避免进程级全局 todo 串扰。
+   */
+  getPendingTodosForAgent?: (agentRunId: string) => RunnerTodoItem[];
+  /**
+   * 单 Agent 向后兼容的待办清单访问器。
+   * 当 `getPendingTodosForAgent` 未提供时回退到此函数。
    */
   getPendingTodos?: () => RunnerTodoItem[];
+  /** 可选透传给子代理的安全上下文与 provider 能力。 */
+  workspaceScope?: RunOptions["workspaceScope"];
+  resolveToolDomain?: RunOptions["resolveToolDomain"];
+  providerCapabilities?: RunOptions["providerCapabilities"];
 }
 
 /**
@@ -79,13 +88,13 @@ export interface RunRoleParams {
   /** Exclude orchestration tools from both the model prompt and runtime. */
   disableOrchestrationTools?: boolean;
   /**
-   * 读取当前 todo 清单的访问器（由 server 侧注入，引用 apps/server/todo-tools
-   * 的模块级 currentTodos）。runner 在「模型自主结束」退出前调用它，若有
-   * pending/in_progress 项则判定为「模型放弃」，追加提醒到 finalText。
-   *
-   * 委派（delegate）子任务时不透传：子任务有自己的 todo 上下文，且
-   * currentTodos 是进程级全局，子任务运行期间会被子任务自己的 todo_write
-   * 覆盖。所以只有顶层 chat-service 调 runRole 时注入。
+   * 按执行上下文/Worker（agentRunId）隔离读取待办清单的访问器。
+   * 优先于 `getPendingTodos` 使用，消除多 Worker 并发时的进程级全局串扰。
+   */
+  getPendingTodosForAgent?: (agentRunId: string) => RunnerTodoItem[];
+  /**
+   * 单 Agent 向后兼容的待办清单访问器。
+   * 未提供 `getPendingTodosForAgent` 时使用；单 Agent 路径行为保持不变。
    */
   getPendingTodos?: () => RunnerTodoItem[];
   /** 外部 UI 或远程 Proxy 提供的 Ask User resolver。 */
@@ -95,12 +104,26 @@ export interface RunRoleParams {
   /** 可选的顶层工具批次持久化边界。 */
   toolBatch?: import("@zero/agent-types").RunOptions["toolBatch"];
   toolBatchForAgent?: (agentRunId: string) => NonNullable<import("@zero/agent-types").RunOptions["toolBatch"]>;
+  /** 覆盖透传给 `runner.run` / `policy.evaluate` 的角色名（默认取 `role.name`）。 */
+  roleName?: string;
+  /** 透传给 `runner.run` / `policy.evaluate` 的工作区作用域。 */
+  workspaceScope?: RunOptions["workspaceScope"];
+  /** 透传给 `runner.run` / `policy.evaluate` 的工具策略域解析器。 */
+  resolveToolDomain?: RunOptions["resolveToolDomain"];
+  /** 透传给 `runner.run` 的 provider 能力开关（如 `supportsStreamIncludeUsage`）。 */
+  providerCapabilities?: RunOptions["providerCapabilities"];
+  /** 透传给 `runner.run` 的每轮结束回调（含真实/估算 `usage`）。 */
+  onRoundEnd?: RunOptions["onRoundEnd"];
+  /** 非系统预算告警信号回调（与 trailing user advisory 并行发出，绝不修改 `system` 前缀）。 */
+  onBudgetAdvisory?: (advisory: BudgetAdvisory) => void;
 }
 
 export interface RunRoleResult {
   finalText: string;
   toolCalls: import("@zero/agent-types").RecordedToolCall[];
   finishReason?: import("@zero/agent-types").RunnerResult["finishReason"];
+  /** 本次运行累计的真实或估算 Token / Cache 用量（透传自 `RunnerResult.usage`）。 */
+  usage?: RunnerUsage;
   artifacts: string[];
   durationMs: number;
 }

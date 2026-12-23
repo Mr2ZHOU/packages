@@ -40,6 +40,8 @@ export {
   type RuntimeApprovalOverride,
 } from "./risk-profile.js";
 
+import type { ApprovalCorrelation } from "./approval.js";
+
 export type PolicyDomain = "command" | "file" | "browser" | "network" | "remote" | "approval";
 
 export type PolicyDecision = "allow" | "prompt" | "deny";
@@ -68,11 +70,7 @@ export interface PolicyRequest {
    * 三轨统一关联面——引擎不消费，透传给审批桥（ApprovalUiBridge）做审计
    * 关联与弹窗路由；缺省由桥生成临时 id（operation+时间戳）。
    */
-  readonly correlation?: {
-    track: "tool" | "task" | "workflow";
-    id: string;
-    windowId?: string;
-  };
+  readonly correlation?: ApprovalCorrelation;
 }
 
 export interface PolicyResult {
@@ -85,6 +83,8 @@ export interface PolicyResult {
   readonly assessedRisk: AssessedRisk;
   /** 策略版本，用于审计回放 */
   readonly policyVersion: string;
+  /** 审批域是否命中会话/Swarm 级放行记忆 */
+  readonly fromMemory?: boolean;
 }
 
 export interface WorkspaceScope {
@@ -158,29 +158,81 @@ export interface BrowserPolicyContext {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /**
- * ApprovalMemory — approval 域可选注入的会话级放行记忆。
- * 「同类操作本次会话已批过」→ prompt 决策转为 allow（审计标注 fromMemory）。
+ * 审批作用域四元组（Swarm 级作用域授权）。
+ * 单 Agent 场景下 swarmId / workerId / workspaceRoot 缺省为空串，向后兼容旧 sessionId 隔离行为。
+ */
+export interface ApprovalScope {
+  readonly sessionId?: string;
+  readonly swarmId?: string;
+  readonly workerId?: string;
+  readonly workspaceRoot?: string;
+}
+
+/** 归一化工作区根路径，避免尾斜杠或路径分隔符差异造成作用域键漂移 */
+export function normalizeApprovalWorkspaceRoot(workspaceRoot?: string): string {
+  if (!workspaceRoot) return "";
+  return workspaceRoot.replace(/\\/g, "/").replace(/\/+$/, "") || "/";
+}
+
+/** 生成 (sessionId, swarmId, workerId, workspaceRoot) 四元组缓存键 */
+export function buildApprovalScopeKey(
+  scope?: string | ApprovalScope,
+  defaults?: ApprovalScope,
+): string {
+  const sessionId = typeof scope === "string"
+    ? scope
+    : (scope?.sessionId ?? defaults?.sessionId);
+  const swarmId = typeof scope === "string"
+    ? defaults?.swarmId
+    : (scope?.swarmId ?? defaults?.swarmId);
+  const workerId = typeof scope === "string"
+    ? defaults?.workerId
+    : (scope?.workerId ?? defaults?.workerId);
+  const workspaceRoot = typeof scope === "string"
+    ? defaults?.workspaceRoot
+    : (scope?.workspaceRoot ?? defaults?.workspaceRoot);
+  return JSON.stringify([
+    sessionId ?? "",
+    swarmId ?? "",
+    workerId ?? "",
+    normalizeApprovalWorkspaceRoot(workspaceRoot),
+  ]);
+}
+
+/**
+ * ApprovalMemory — approval 域可选注入的会话/Swarm 级放行记忆。
+ * 「同类操作在同作用域已批过」→ prompt 决策转为 allow（审计标注 fromMemory）。
  * 引擎本身无状态；记忆是注入的策略状态，宿主决定是否启用。
  */
 export interface ApprovalMemory {
-  /** 查询同类操作是否已在本会话获批 */
-  lookup(operation: string, target: string, sessionId?: string): Promise<boolean>;
-  /** 记录一次用户批准 */
-  record(operation: string, target: string, sessionId?: string): Promise<void>;
+  /** 查询同类操作是否已在对应作用域获批（第三参兼容 legacy sessionId 字符串或四元组 ApprovalScope） */
+  lookup(operation: string, target: string, scope?: string | ApprovalScope): Promise<boolean>;
+  /** 记录一次用户批准（第三参兼容 legacy sessionId 字符串或四元组 ApprovalScope） */
+  record(operation: string, target: string, scope?: string | ApprovalScope): Promise<void>;
 }
 
-/** 进程内 ApprovalMemory 实现（session-scoped，精确 operation+target 匹配） */
+/** 进程内 ApprovalMemory 实现（按 (sessionId, swarmId, workerId, workspaceRoot) 四元组隔离，精确 operation+target 匹配） */
 export class InMemoryApprovalMemory implements ApprovalMemory {
   private readonly approved = new Map<string, Set<string>>();
+  private readonly defaultScope: ApprovalScope;
 
-  constructor(private readonly sessionId?: string) {}
-
-  async lookup(operation: string, target: string, sessionId?: string): Promise<boolean> {
-    return this.approved.get(sessionId ?? this.sessionId ?? "")?.has(JSON.stringify([operation, target])) ?? false;
+  constructor(defaultScope?: string | ApprovalScope) {
+    this.defaultScope =
+      typeof defaultScope === "string"
+        ? { sessionId: defaultScope }
+        : { ...(defaultScope ?? {}) };
   }
 
-  async record(operation: string, target: string, sessionId?: string): Promise<void> {
-    const key = sessionId ?? this.sessionId ?? "";
+  private resolveKey(scope?: string | ApprovalScope): string {
+    return buildApprovalScopeKey(scope, this.defaultScope);
+  }
+
+  async lookup(operation: string, target: string, scope?: string | ApprovalScope): Promise<boolean> {
+    return this.approved.get(this.resolveKey(scope))?.has(JSON.stringify([operation, target])) ?? false;
+  }
+
+  async record(operation: string, target: string, scope?: string | ApprovalScope): Promise<void> {
+    const key = this.resolveKey(scope);
     let set = this.approved.get(key);
     if (!set) {
       set = new Set();

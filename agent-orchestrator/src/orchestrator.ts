@@ -1,4 +1,4 @@
-import type { Tool, RunnerCallbacks, RunnerMessage, RecordedToolCall, AgentRunner, OrchestrationEvent, RunOptions } from "@zero/agent-types";
+import type { Tool, RunnerCallbacks, RunnerMessage, RecordedToolCall, AgentRunner, OrchestrationEvent, RunOptions, RunnerUsage } from "@zero/agent-types";
 import { randomUUID } from "node:crypto";
 import type { PolicyEngine } from "@zero/agent-security";
 import type { OrchestratorRole } from "./role-contract.js";
@@ -9,7 +9,7 @@ import { assembleRuntime, type AgentRuntime } from "./runtime.js";
 import { buildSystemPrompt } from "./system-prompt.js";
 import { fireHook, inheritHooks } from "./hook-utils.js";
 import { buildOrchestrationTools } from "./orchestration-tools.js";
-import { checkTokenBudget } from "./token-budget.js";
+import { checkTokenBudget, type BudgetAdvisory } from "./token-budget.js";
 
 /**
  * Orchestrator — multi-agent dispatch kernel (provider-agnostic).
@@ -50,6 +50,14 @@ export interface OrchestratorOpts {
   policy?: PolicyEngine;
   /** 提供用户审批通道；未注入时 runner 继续按 fail-closed 拒绝。 */
   policyBridge?: RunOptions["policyBridge"];
+  /** 默认工作区作用域，透传给 `runner.run` / `policy.evaluate`。 */
+  workspaceScope?: RunOptions["workspaceScope"];
+  /** 默认工具策略域解析器，透传给 `runner.run` / `policy.evaluate`。 */
+  resolveToolDomain?: RunOptions["resolveToolDomain"];
+  /** 默认 provider 能力开关，透传给 `runner.run`。 */
+  providerCapabilities?: RunOptions["providerCapabilities"];
+  /** 非系统预算告警信号回调（与 trailing user advisory 并行发出）。 */
+  onBudgetAdvisory?: (advisory: BudgetAdvisory) => void;
   /**
    * Business tool map builder: given a role, return its business tool map (vault/comfy/cli etc).
    * Orchestrator appends orchestration tools (delegate / handoff / ...) on top.
@@ -97,6 +105,10 @@ export class Orchestrator implements OrchestratorLike {
   private readonly runnerFactory: (role: OrchestratorRole) => AgentRunner | Promise<AgentRunner>;
   private readonly policy?: PolicyEngine;
   private readonly policyBridge?: RunOptions["policyBridge"];
+  private readonly workspaceScope?: RunOptions["workspaceScope"];
+  private readonly resolveToolDomain?: RunOptions["resolveToolDomain"];
+  private readonly providerCapabilities?: RunOptions["providerCapabilities"];
+  private readonly onBudgetAdvisory?: (advisory: BudgetAdvisory) => void;
   private readonly buildToolMap: (role: OrchestratorRole) => Map<string, Tool>;
   private readonly extractArtifacts: (toolCalls: RecordedToolCall[]) => string[];
   private readonly onOrchestrationEvent?: (ev: OrchestrationEvent) => void;
@@ -111,6 +123,10 @@ export class Orchestrator implements OrchestratorLike {
     this.runnerFactory = opts.runnerFactory;
     this.policy = opts.policy;
     this.policyBridge = opts.policyBridge;
+    this.workspaceScope = opts.workspaceScope;
+    this.resolveToolDomain = opts.resolveToolDomain;
+    this.providerCapabilities = opts.providerCapabilities;
+    this.onBudgetAdvisory = opts.onBudgetAdvisory;
     this.buildToolMap = opts.buildToolMap;
     this.extractArtifacts = opts.extractArtifacts ?? defaultExtractArtifacts;
     this.onOrchestrationEvent = opts.onOrchestrationEvent;
@@ -129,6 +145,10 @@ export class Orchestrator implements OrchestratorLike {
     const parent = p.parentAgentRunId ? { parentAgentRunId: p.parentAgentRunId } : {};
     const registry = p.registryOverride ?? this.registry;
 
+    const workspaceScope = p.workspaceScope ?? this.workspaceScope;
+    const resolveToolDomain = p.resolveToolDomain ?? this.resolveToolDomain;
+    const providerCapabilities = p.providerCapabilities ?? this.providerCapabilities;
+
     const baseToolMap = this.buildToolMap(p.role);
     const orchToolMap = new Map<string, Tool>(baseToolMap);
     const bubble = this.makeBubble(p.callbacks, p.role.name);
@@ -146,8 +166,12 @@ export class Orchestrator implements OrchestratorLike {
       emitEvent: this.onOrchestrationEvent
         ? (ev) => this.onOrchestrationEvent!({ ...ev, depth: p.depth } as OrchestrationEvent)
         : undefined,
-      // 透传 todo 访问器给 orchestration tools（delegate 用它校验子任务 todo）
+      // 优先透传按 agentRunId 隔离的 todo 访问器；未提供时保留旧 getPendingTodos 兼容
+      ...(p.getPendingTodosForAgent ? { getPendingTodosForAgent: p.getPendingTodosForAgent } : {}),
       ...(p.getPendingTodos ? { getPendingTodos: p.getPendingTodos } : {}),
+      ...(workspaceScope ? { workspaceScope } : {}),
+      ...(resolveToolDomain ? { resolveToolDomain } : {}),
+      ...(providerCapabilities ? { providerCapabilities } : {}),
     };
     for (const t of p.disableOrchestrationTools ? [] : buildOrchestrationTools(orchCtx, p.role, registry)) {
       orchToolMap.set(t.definition.name, t);
@@ -179,27 +203,48 @@ export class Orchestrator implements OrchestratorLike {
     const content = p.context ? p.prompt + "\n\n## 上下文\n" + p.context : p.prompt;
     messages.push({ role: "user", content: p.promptContent ?? content });
 
-    // P0: Check token budget before calling the model.
-    // If the system prompt + messages approach the context window, append
-    // a budget-urgency suffix and log a warning. This prevents the HTTP 200
-    // empty-body error from silent context-window overflow.
+    // Check token budget before calling the model.
+    // Never mutate `system`: keep the system prompt prefix byte-for-byte frozen to
+    // preserve Prompt Prefix Caching across turns and threshold crossings.
+    // Deliver budget advisories via runtime control callback + trailing non-system user note.
     if (maxContextTokens && maxContextTokens < Number.MAX_SAFE_INTEGER) {
       const messagesText = messages.map(m => {
-        const content = typeof m.content === "string" ? m.content : "[multi-part]";
-        return (m.role === "user" ? "User: " : "Assistant: ") + content;
+        const msgContent = typeof m.content === "string" ? m.content : "[multi-part]";
+        return (m.role === "user" ? "User: " : "Assistant: ") + msgContent;
       }).join("\n\n");
       const budget = checkTokenBudget(system, messagesText, p.role, maxContextTokens);
-      if (budget.systemSuffix) {
-        system = system + budget.systemSuffix;
+      if (budget.advisory) {
+        p.onBudgetAdvisory?.(budget.advisory);
+        this.onBudgetAdvisory?.(budget.advisory);
+        const advisoryBlock =
+          `<budget_advisory level="${budget.advisory.level}">\n${budget.advisory.message}\n</budget_advisory>`;
+        const lastIdx = messages.length - 1;
+        const lastMsg = messages[lastIdx];
+        if (lastMsg && lastMsg.role === "user") {
+          if (typeof lastMsg.content === "string") {
+            messages[lastIdx] = { role: "user", content: `${lastMsg.content}\n\n${advisoryBlock}` };
+          } else {
+            messages[lastIdx] = {
+              role: "user",
+              content: [...lastMsg.content, { type: "text", text: `\n\n${advisoryBlock}` }],
+            };
+          }
+        } else {
+          messages.push({ role: "user", content: advisoryBlock });
+        }
       }
     }
 
     const runner = await this.runnerFactory(p.role);
     const maxRounds = p.maxRoundsOverride ?? p.role.maxRounds ?? this.defaultMaxRounds;
+    const scopedGetPendingTodos = p.getPendingTodosForAgent
+      ? () => p.getPendingTodosForAgent!(agentRunId)
+      : p.getPendingTodos;
 
     let finalText = "";
     let toolCalls: RecordedToolCall[] = [];
     let finishReason: RunRoleResult["finishReason"];
+    let usage: RunnerUsage | undefined;
     let success = false;
 
     // 周期性心跳：所有层级（含 depth=0 顶层直跑）每 30s 发送 __heartbeat 事件，
@@ -242,13 +287,19 @@ export class Orchestrator implements OrchestratorLike {
         // 未注入时 runner.run 收到的 options 不含 policy 字段（零回归）。
         ...(this.policy ? { policy: this.policy } : {}),
         ...(this.policyBridge ? { policyBridge: this.policyBridge } : {}),
-        // 透传 todo 访问器给 runner，用于退出前的防放弃校验。
-        // 仅顶层 runRole 注入；delegate 子任务不透传（见 RunRoleParams 注释）
-        ...(p.getPendingTodos ? { getPendingTodos: p.getPendingTodos } : {}),
+        roleName: p.roleName ?? p.role.name,
+        ...(workspaceScope ? { workspaceScope } : {}),
+        ...(resolveToolDomain ? { resolveToolDomain } : {}),
+        ...(providerCapabilities ? { providerCapabilities } : {}),
+        ...(p.onRoundEnd ? { onRoundEnd: p.onRoundEnd } : {}),
+        // 优先使用按 agentRunId 隔离的 todo 访问器，消除多 Worker 并发串扰；
+        // 未提供时保留单 Agent `getPendingTodos` 向后兼容。
+        ...(scopedGetPendingTodos ? { getPendingTodos: scopedGetPendingTodos } : {}),
       });
       finalText = result.finalText;
       finishReason = result.finishReason;
       toolCalls = result.toolCalls;
+      usage = result.usage;
       success = true;
     } finally {
       p.callbacks.onAgentStatus?.({ agentRunId, ...parent, roleId: p.role.name, status: p.signal?.aborted ? "cancelled" : success ? "completed" : "failed" });
@@ -276,6 +327,7 @@ export class Orchestrator implements OrchestratorLike {
       finalText,
       toolCalls,
       ...(finishReason ? { finishReason } : {}),
+      ...(usage ? { usage } : {}),
       artifacts: this.extractArtifacts(toolCalls),
       durationMs: Date.now() - start,
     };

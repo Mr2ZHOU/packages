@@ -14,7 +14,32 @@ import type { RecordedToolCall } from "./chat-message.js";
 import type { ToolResult } from "./tool.js";
 import type { OrchestrationEvent } from "./orchestration-event.js";
 import type { CompactStrategy, CompactEvent } from "./compact.js";
-import type { PolicyEngine } from "@zero/agent-security";
+import type { PolicyDomain, PolicyEngine, WorkspaceScope } from "@zero/agent-security";
+
+export type RunnerUsageSource = "provider" | "estimated";
+
+export interface RunnerUsage {
+  promptTokens: number;
+  completionTokens: number;
+  cachedTokens: number;
+  usageSource: RunnerUsageSource;
+}
+
+export interface RunnerProviderCapabilities {
+  /**
+   * 是否支持 OpenAI `stream_options: { include_usage: true }`。
+   * - `true` 或省略：默认启用（遇到不兼容代理 HTTP 400 时自动降级重试并按 endpoint 缓存）。
+   * - `false`：显式禁用，不发送 `stream_options`。
+   */
+  supportsStreamIncludeUsage?: boolean;
+}
+
+export interface RunnerRoundEndInfo {
+  round: number;
+  messages: RunnerMessage[];
+  /** 本轮真实或估算 Token / Cache 用量 */
+  usage?: RunnerUsage;
+}
 
 export interface RunnerTool {
   name: string;
@@ -123,7 +148,7 @@ export interface RunOptions {
    * runner 会 await 该回调——宿主可在此保存检查点，或通过挂起该 Promise
    * 实现「当前轮结束后暂停」。未注入时零行为变化。
    */
-  onRoundEnd?: (info: { round: number; messages: RunnerMessage[] }) => Promise<void>;
+  onRoundEnd?: (info: RunnerRoundEndInfo) => Promise<void>;
   /** 可选的工具批次持久化边界；start 必须在任何工具执行前成功。 */
   toolBatch?: {
     start(info: { round: number; toolCallIds: string[] }): Promise<void>;
@@ -168,6 +193,25 @@ export interface RunOptions {
    */
   policy?: PolicyEngine;
   /**
+   * 传递给 `policy.evaluate()` 的角色名（principal）。
+   * 缺省回退为 `"agent"`，保持旧单 Agent 调用方完全向后兼容。
+   */
+  roleName?: string;
+  /**
+   * 传递给 `policy.evaluate()` 的工作区作用域（授权根路径、拒绝路径、允许域名）。
+   * 缺省回退为空作用域 `{ roots: [], deniedPaths: [], allowedHosts: [] }`。
+   */
+  workspaceScope?: WorkspaceScope;
+  /**
+   * 将工具名（及可选入参）映射为 `PolicyDomain` 的解析器。
+   * 缺省回退为 `"command"`。
+   */
+  resolveToolDomain?: (toolName: string, input?: Record<string, unknown>) => PolicyDomain;
+  /**
+   * Provider 能力开关（例如是否支持流式 `stream_options.include_usage`）。
+   */
+  providerCapabilities?: RunnerProviderCapabilities;
+  /**
    * policy prompt 决策的审批执行通道（platform-integration-gaps 决策 2/3）。
    *
    * policy 返回 prompt 时：有 policyBridge → await 征询（allow 放行执行 /
@@ -201,6 +245,8 @@ export interface RunnerResult {
   finalText: string;
   toolCalls: RecordedToolCall[];
   finishReason?: "completed" | "round_limit" | "output_limit" | "cancelled";
+  /** 本次运行累计的真实或估算 Token / Cache 用量 */
+  usage?: RunnerUsage;
 }
 
 /** 别名：与 SDK 文档常用命名对齐 */

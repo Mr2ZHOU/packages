@@ -128,6 +128,101 @@ async function main(): Promise<void> {
     assert.equal(await p3, "deny", "denyAll fail-closed");
   }
 
+  // ── 5b. ApprovalUiBridge：Swarm correlation 透传 + (swarmId, workerId, risk) 并发分组排队 ──
+  {
+    const auditEvents: Array<{ kind: string; correlation?: Record<string, string> }> = [];
+    const bridge = new ApprovalUiBridge({
+      timeoutMs: null,
+      audit: { emit: (e) => { auditEvents.push(e as never); } },
+    });
+
+    // 并发入队：sw-1 下 w-1 两条 medium、w-2 一条 medium、w-1 一条 high；sw-2 下 w-1 一条 medium
+    const pW1M1 = bridge.ask({
+      operation: "shell.exec",
+      risk: "medium",
+      toolName: "shell",
+      correlation: { track: "tool", id: "sw1:w1:m1", swarmId: "sw-1", workerId: "w-1", worktreePath: "/repoA" },
+    });
+    const pW1M2 = bridge.ask({
+      operation: "file.read",
+      risk: "medium",
+      toolName: "fs",
+      correlation: { track: "tool", id: "sw1:w1:m2", swarmId: "sw-1", workerId: "w-1", worktreePath: "/repoA" },
+    });
+    const pW2M1 = bridge.ask({
+      operation: "shell.exec",
+      risk: "medium",
+      toolName: "shell",
+      correlation: { track: "tool", id: "sw1:w2:m1", swarmId: "sw-1", workerId: "w-2", worktreePath: "/repoA" },
+    });
+    const pW1H1 = bridge.ask({
+      operation: "shell.exec",
+      risk: "high",
+      toolName: "shell",
+      correlation: { track: "tool", id: "sw1:w1:h1", swarmId: "sw-1", workerId: "w-1", worktreePath: "/repoA" },
+    });
+    const pSw2M1 = bridge.ask({
+      operation: "shell.exec",
+      risk: "medium",
+      toolName: "shell",
+      correlation: { track: "tool", id: "sw2:w1:m1", swarmId: "sw-2", workerId: "w-1", worktreePath: "/repoB" },
+    });
+
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(bridge.pendingCount, 5);
+
+    // 审计事件携带 swarmId / workerId / worktreePath
+    const firstAudit = auditEvents.find((e) => e.kind === "approval.requested" && e.correlation?.id === "sw1:w1:m1");
+    assert.equal(firstAudit?.correlation?.swarmId, "sw-1");
+    assert.equal(firstAudit?.correlation?.workerId, "w-1");
+    assert.equal(firstAudit?.correlation?.worktreePath, "/repoA");
+
+    // 按 (swarmId, workerId, risk) 分组查询
+    const sw1Groups = bridge.listPendingForSwarm("sw-1");
+    assert.equal(sw1Groups.length, 3, "sw-1 has 3 distinct (swarmId, workerId, risk) groups");
+    const w1MedGroup = sw1Groups.find((g) => g.workerId === "w-1" && g.risk === "medium");
+    assert.ok(w1MedGroup);
+    assert.equal(w1MedGroup!.batchAllowable, true);
+    assert.deepEqual(w1MedGroup!.items.map((i) => i.correlationId), ["sw1:w1:m1", "sw1:w1:m2"], "FIFO order preserved");
+    assert.equal(w1MedGroup!.items[0]?.correlation.worktreePath, "/repoA");
+
+    const w1HighGroup = sw1Groups.find((g) => g.workerId === "w-1" && g.risk === "high");
+    assert.ok(w1HighGroup);
+    assert.equal(w1HighGroup!.batchAllowable, false, "high risk group must not be batchAllowable");
+
+    // high 风险组禁止批量 allow（强制逐条确认）
+    assert.deepEqual(
+      bridge.decideGroup({ swarmId: "sw-1", workerId: "w-1", risk: "high" }, "allow"),
+      [],
+      "batch allow rejected for high risk group",
+    );
+    assert.ok(bridge.getPending("sw1:w1:h1"), "high risk item remains pending");
+
+    // medium 风险组允许批量 allow，且不影响其他 worker 或其他 swarm
+    const allowedIds = bridge.decideGroup({ swarmId: "sw-1", workerId: "w-1", risk: "medium" }, "allow");
+    assert.deepEqual(allowedIds, ["sw1:w1:m1", "sw1:w1:m2"]);
+    assert.equal(await pW1M1, "allow");
+    assert.equal(await pW1M2, "allow");
+    assert.equal(bridge.pendingCount, 3);
+
+    // high 风险需逐条确认
+    assert.equal(bridge.decide("sw1:w1:h1", "allow"), true);
+    assert.equal(await pW1H1, "allow");
+
+    // denySwarm 仅拒绝指定 Swarm，不影响 sw-2
+    const deniedSw1 = bridge.denySwarm("sw-1");
+    assert.deepEqual(deniedSw1, ["sw1:w2:m1"]);
+    assert.equal(await pW2M1, "deny");
+    assert.equal(bridge.pendingCount, 1);
+    assert.equal(bridge.listPendingForSwarm("sw-1").length, 0);
+    assert.equal(bridge.listPendingForSwarm("sw-2").length, 1);
+
+    // 清理 sw-2
+    assert.deepEqual(bridge.decideGroup({ swarmId: "sw-2", workerId: "w-1", risk: "medium" }, "deny"), ["sw2:w1:m1"]);
+    assert.equal(await pSw2M1, "deny");
+    assert.equal(bridge.pendingCount, 0);
+  }
+
   // ── 6. PlatformContext：dataRoot 推导 + 组合根构建 + builtinDomainsFromContext ──
   {
     // 推导表断言（spec：dataRoot 推导）

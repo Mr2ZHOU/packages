@@ -1,4 +1,5 @@
-﻿import type { Tool } from "@zero/agent-types";
+﻿import { randomUUID } from "node:crypto";
+import type { Tool } from "@zero/agent-types";
 import { LlmQuotaError } from "@zero/agent-types";
 import type { AgentRegistry } from "../agent-registry.js";
 import type { OrchestrationCtx } from "../types.js";
@@ -75,9 +76,15 @@ export function makeParallelTool(ctx: OrchestrationCtx, registry: AgentRegistry)
             role: target, prompt: t.task, context: t.context,
             callbacks: ctx.bubble, depth: ctx.depth + 1, chain: ctx.parentChain,
             kind: "delegate", from: ctx.parentRole.name, signal: ctx.signal,
-          parentAgentRunId: ctx.agentRunId,
-          toolBatchForAgent: ctx.toolBatchForAgent,
-          askUser: ctx.askUser, contextControlForAgent:ctx.contextControlForAgent,
+            agentRunId: randomUUID(),
+            parentAgentRunId: ctx.agentRunId,
+            toolBatchForAgent: ctx.toolBatchForAgent,
+            askUser: ctx.askUser,
+            contextControlForAgent: ctx.contextControlForAgent,
+            ...(ctx.getPendingTodosForAgent ? { getPendingTodosForAgent: ctx.getPendingTodosForAgent } : {}),
+            ...(ctx.workspaceScope ? { workspaceScope: ctx.workspaceScope } : {}),
+            ...(ctx.resolveToolDomain ? { resolveToolDomain: ctx.resolveToolDomain } : {}),
+            ...(ctx.providerCapabilities ? { providerCapabilities: ctx.providerCapabilities } : {}),
           });
           results[i] = { index: i, role: target.name, task: t.task, summary: sub.finalText, artifacts: sub.artifacts, toolCalls: sub.toolCalls.length, durationMs: sub.durationMs, success: true };
         } catch (e) {

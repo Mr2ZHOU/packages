@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { OrchestratorRole } from "../role-contract.js";
 import type { Tool } from "@zero/agent-types";
 import { LlmQuotaError } from "@zero/agent-types";
@@ -45,6 +46,7 @@ export function makeDelegateTool(ctx: OrchestrationCtx, registry: { getAgent: (n
       fireHook(ctx.bubble, "__delegateStart", target.name, task);
       ctx.emitEvent?.({ type: "delegate_start", role: target.name, task });
       try {
+        const subAgentRunId = randomUUID();
         const sub = await ctx.orchestrator.runRole({
           role: target,
           prompt: task,
@@ -55,17 +57,23 @@ export function makeDelegateTool(ctx: OrchestrationCtx, registry: { getAgent: (n
           kind: "delegate",
           from: ctx.parentRole.name,
           signal: ctx.signal,
+          agentRunId: subAgentRunId,
           parentAgentRunId: ctx.agentRunId,
           toolBatchForAgent: ctx.toolBatchForAgent,
-          askUser: ctx.askUser, contextControlForAgent:ctx.contextControlForAgent,
+          askUser: ctx.askUser,
+          contextControlForAgent: ctx.contextControlForAgent,
+          ...(ctx.getPendingTodosForAgent ? { getPendingTodosForAgent: ctx.getPendingTodosForAgent } : {}),
+          ...(ctx.workspaceScope ? { workspaceScope: ctx.workspaceScope } : {}),
+          ...(ctx.resolveToolDomain ? { resolveToolDomain: ctx.resolveToolDomain } : {}),
+          ...(ctx.providerCapabilities ? { providerCapabilities: ctx.providerCapabilities } : {}),
         });
 
-        // 方案3：校验子任务 todo 是否做完。currentTodos 是进程级全局，子任务
-        // runRole 结束后它反映子任务的最终 todo 状态。若有 pending/in_progress
-        // 项，说明子任务提前结束（典型：工具失败后模型自主放弃），在 summary
-        // 追加警告，让 CEO 拿到准确信号而非「任务完成」的假象。
+        // 校验子任务 todo 是否做完：优先按 subAgentRunId 读取隔离的 todo 状态，
+        // 避免并发 Worker 之间的进程级全局状态串扰；未注入隔离访问器时回退到旧单 Agent 访问器。
         let summary = sub.finalText;
-        const pendingTodosAfter = ctx.getPendingTodos?.() ?? [];
+        const pendingTodosAfter = ctx.getPendingTodosForAgent
+          ? ctx.getPendingTodosForAgent(subAgentRunId)
+          : (ctx.getPendingTodos?.() ?? []);
         const pendingCount = pendingTodosAfter.filter(
           (t) => t.status === "pending" || t.status === "in_progress",
         ).length;

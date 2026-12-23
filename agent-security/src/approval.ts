@@ -5,6 +5,12 @@ export interface ApprovalCorrelation {
   id: string;
   /** 发起窗口（多窗口宿主用于审批弹窗路由；单窗可省） */
   windowId?: string;
+  /** 所属 Swarm ID（Swarm 场景可选透传） */
+  swarmId?: string;
+  /** 所属 Worker ID（Swarm 场景可选透传） */
+  workerId?: string;
+  /** Worker 关联工作树路径（Phase 1 预留为空或主工作区只读路径） */
+  worktreePath?: string;
 }
 
 /** 三轨归一后的审批请求（桥的 ask 输入） */

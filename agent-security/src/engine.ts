@@ -10,6 +10,7 @@ import {
   resolveApprovalGateDecision,
   type ApprovalMemory,
   type ApprovalRiskDomain,
+  type ApprovalScope,
   type AssessedRisk,
   type AuditRedactor,
   type NetworkCheckOptions,
@@ -142,6 +143,11 @@ interface DomainRules {
   rules: unknown;
 }
 
+interface InnerEvaluation {
+  result: PolicyResult;
+  fromMemory: boolean;
+}
+
 const FAIL_CLOSED: PolicyResult = {
   decision: "deny",
   reason: "policy engine error",
@@ -178,13 +184,16 @@ export class DefaultPolicyEngine {
 
   async evaluate(request: PolicyRequest, scope: WorkspaceScope): Promise<PolicyResult> {
     let result: PolicyResult;
+    let fromMemory = false;
     try {
-      result = await this.evaluateInner(request, scope);
+      const evaluated = await this.evaluateInner(request, scope);
+      result = evaluated.result;
+      fromMemory = evaluated.fromMemory;
     } catch (err) {
       // fail-closed：引擎异常视为 hardGate deny
       result = { ...FAIL_CLOSED, reason: `policy engine error: ${err instanceof Error ? err.message : String(err)}` };
     }
-    this.pushAudit(request, result);
+    this.pushAudit(request, result, fromMemory);
     return result;
   }
 
@@ -215,8 +224,9 @@ export class DefaultPolicyEngine {
 
   // ── 内部：各域判定 ──
 
-  private async evaluateInner(request: PolicyRequest, scope: WorkspaceScope): Promise<PolicyResult> {
+  private async evaluateInner(request: PolicyRequest, scope: WorkspaceScope): Promise<InnerEvaluation> {
     let base: PolicyResult;
+    let fromMemory = false;
     switch (request.domain) {
       case "command":
         base = this.evaluateCommand(request);
@@ -228,26 +238,32 @@ export class DefaultPolicyEngine {
         base = this.evaluateBrowser(request);
         break;
       case "network":
-        return this.evaluateNetwork(request, scope);
+        return { result: await this.evaluateNetwork(request, scope), fromMemory: false };
       case "remote":
         base = await this.evaluateRemote(request);
         break;
-      case "approval":
-        base = await this.evaluateApproval(request);
+      case "approval": {
+        const evaluated = await this.evaluateApproval(request);
+        base = evaluated.result;
+        fromMemory = evaluated.fromMemory;
         break;
+      }
       default:
-        return this.result(request, "deny", `unknown policy domain: ${String((request as PolicyRequest).domain)}`, true, "critical");
+        return {
+          result: this.result(request, "deny", `unknown policy domain: ${String((request as PolicyRequest).domain)}`, true, "critical"),
+          fromMemory: false,
+        };
     }
 
     // Layer 1 hard safety gates and explicit denies are NEVER bypassed by profiles or overrides.
     if (base.hardGate || base.decision === "deny" || base.assessedRisk === "critical") {
-      return base;
+      return { result: base, fromMemory };
     }
 
     const override = this.getRuntimeApprovalOverride?.(request);
     const hasProfileOrOverride = Boolean(this.riskProfile || override);
     if (!hasProfileOrOverride) {
-      return base;
+      return { result: base, fromMemory };
     }
 
     // Layer 2: optional pluggable RiskClassificationProfile rules.
@@ -272,7 +288,7 @@ export class DefaultPolicyEngine {
     // Layer 3: ApprovalGatePolicy (respects disableRiskCheck, disabledRiskDomains, strict/auto_medium/auto_all).
     // Preserve explicit allow from base (e.g. approvalMode === "none" or approvalMemory hit) unless a profile rule escalated risk.
     if (base.decision === "allow" && !ruleEscalated) {
-      return this.result(request, "allow", reason, false, risk);
+      return { result: this.result(request, "allow", reason, false, risk, base.fromMemory), fromMemory };
     }
     const gated = resolveApprovalGateDecision({
       risk,
@@ -282,7 +298,10 @@ export class DefaultPolicyEngine {
       profile: this.riskProfile,
       override,
     });
-    return this.result(request, gated.decision, gated.reason, gated.hardGate, gated.assessedRisk);
+    return {
+      result: this.result(request, gated.decision, gated.reason, gated.hardGate, gated.assessedRisk, base.fromMemory),
+      fromMemory,
+    };
   }
 
   private inferRiskDomain(request: PolicyRequest): ApprovalRiskDomain | undefined {
@@ -308,9 +327,18 @@ export class DefaultPolicyEngine {
     return undefined;
   }
 
-  private result(request: PolicyRequest, decision: PolicyDecision, reason: string, hardGate: boolean, risk: AssessedRisk): PolicyResult {
+  private result(
+    request: PolicyRequest,
+    decision: PolicyDecision,
+    reason: string,
+    hardGate: boolean,
+    risk: AssessedRisk,
+    fromMemory?: boolean,
+  ): PolicyResult {
     const version = this.versions.get(request.domain)?.version ?? 0;
-    return { decision, reason, hardGate, assessedRisk: risk, policyVersion: String(version) };
+    return fromMemory !== undefined
+      ? { decision, reason, hardGate, assessedRisk: risk, policyVersion: String(version), fromMemory }
+      : { decision, reason, hardGate, assessedRisk: risk, policyVersion: String(version) };
   }
 
   private evaluateCommand(request: PolicyRequest): PolicyResult {
@@ -413,41 +441,87 @@ export class DefaultPolicyEngine {
     return this.result(request, "prompt", `remote operation requires approval: ${a.reason}`, false, "high");
   }
 
-  private async evaluateApproval(request: PolicyRequest): Promise<PolicyResult> {
+  private extractApprovalScope(request: PolicyRequest): ApprovalScope | undefined {
+    const ctx = request.context;
+    const corr = request.correlation;
+    const sessionId = typeof ctx?.sessionId === "string" ? ctx.sessionId : undefined;
+    const swarmId = typeof ctx?.swarmId === "string"
+      ? ctx.swarmId
+      : (typeof corr?.swarmId === "string" ? corr.swarmId : undefined);
+    const workerId = typeof ctx?.workerId === "string"
+      ? ctx.workerId
+      : (typeof corr?.workerId === "string" ? corr.workerId : undefined);
+    const workspaceRoot = typeof ctx?.workspaceRoot === "string"
+      ? ctx.workspaceRoot
+      : (typeof corr?.worktreePath === "string" ? corr.worktreePath : undefined);
+    if (
+      sessionId === undefined
+      && swarmId === undefined
+      && workerId === undefined
+      && workspaceRoot === undefined
+    ) {
+      return undefined;
+    }
+    return { sessionId, swarmId, workerId, workspaceRoot };
+  }
+
+  private async evaluateApproval(request: PolicyRequest): Promise<InnerEvaluation> {
     const risk = request.risk ?? "medium";
     // critical 恒 deny（硬性安全门，不受 mode 影响）
     if (risk === "critical") {
-      return this.result(request, "deny", "hard safety gate: critical operation", true, "critical");
+      return {
+        result: this.result(request, "deny", "hard safety gate: critical operation", true, "critical", false),
+        fromMemory: false,
+      };
     }
     if (risk === "high") {
-      return this.result(request, "prompt", "high risk operation requires approval", false, "high");
+      return {
+        result: this.result(request, "prompt", "high risk operation requires approval", false, "high", false),
+        fromMemory: false,
+      };
     }
-    // 会话级放行记忆命中 → allow（fromMemory 标注）
+    // 会话/Swarm 级放行记忆命中 → allow（fromMemory 标注，经局部返回值传递避免跨 async 竞态）
     if (this.approvalMemory) {
-      const hit = await this.approvalMemory.lookup(request.action, request.target);
+      const approvalScope = this.extractApprovalScope(request);
+      const hit = await this.approvalMemory.lookup(request.action, request.target, approvalScope);
       if (hit) {
-        const r = this.result(request, "allow", "approved earlier in this session (approval memory)", false, risk === "low" ? "low" : "medium");
-        this.lastFromMemory = true;
-        return r;
+        return {
+          result: this.result(
+            request,
+            "allow",
+            "approved earlier in this session (approval memory)",
+            false,
+            risk === "low" ? "low" : "medium",
+            true,
+          ),
+          fromMemory: true,
+        };
       }
     }
     if (this.approvalMode === "none") {
-      return this.result(request, "allow", "approval mode none", false, risk === "low" ? "low" : "medium");
+      return {
+        result: this.result(request, "allow", "approval mode none", false, risk === "low" ? "low" : "medium", false),
+        fromMemory: false,
+      };
     }
     if (this.approvalMode === "always") {
-      return this.result(request, "prompt", "approval mode always", false, risk === "low" ? "low" : "medium");
+      return {
+        result: this.result(request, "prompt", "approval mode always", false, risk === "low" ? "low" : "medium", false),
+        fromMemory: false,
+      };
     }
     // risk-based：low allow，其余 prompt
-    return risk === "low"
-      ? this.result(request, "allow", "low risk operation (risk-based mode)", false, "low")
-      : this.result(request, "prompt", "operation requires approval (risk-based mode)", false, "medium");
+    return {
+      result: risk === "low"
+        ? this.result(request, "allow", "low risk operation (risk-based mode)", false, "low", false)
+        : this.result(request, "prompt", "operation requires approval (risk-based mode)", false, "medium", false),
+      fromMemory: false,
+    };
   }
-
-  private lastFromMemory = false;
 
   // ── 内部：审计 ──
 
-  private pushAudit(request: PolicyRequest, result: PolicyResult): void {
+  private pushAudit(request: PolicyRequest, result: PolicyResult, fromMemory: boolean): void {
     try {
       const record: PolicyAuditRecord = {
         request: { ...request, target: this.redact(request.target) },
@@ -456,9 +530,8 @@ export class DefaultPolicyEngine {
       };
       const requestId = `pol_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
       (record as { requestId?: string }).requestId = requestId;
-      if (this.lastFromMemory) {
+      if (fromMemory) {
         (record as { fromMemory?: boolean }).fromMemory = true;
-        this.lastFromMemory = false;
       }
       this.auditBuffer.push(record);
       if (this.auditBuffer.length > this.capacity) {

@@ -4,6 +4,7 @@ import type {
   AgentRunner,
   RunOptions,
   RunnerResult,
+  RunnerUsage,
   RunnerMessage,
   RunnerContentBlock,
   RecordedToolCall,
@@ -12,9 +13,10 @@ import type {
   AskUserQuestionItem,
 } from "@zero/agent-types";
 import { LlmQuotaError, LlmProviderError, detectQuotaFromText } from "@zero/agent-types";
-import type { PolicyEngine, PolicyRequest } from "@zero/agent-security";
+import type { PolicyDomain, PolicyEngine, PolicyRequest, WorkspaceScope } from "@zero/agent-security";
 import { estimateRequestBudget } from "./request-budget.js";
 import { selectCompactionBoundary } from "./compact/context-boundary.js";
+import { estimateTokens } from "./compact/token-counter.js";
 
 /**
  * 流式 idle 超时缺省值：90 秒无任何 SSE chunk 判定 hang。
@@ -23,6 +25,85 @@ import { selectCompactionBoundary } from "./compact/context-boundary.js";
 const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 90_000;
 const MAX_STREAM_RETRIES = 2;
 const DEFAULT_STREAM_RETRY_DELAY_MS = 800;
+
+interface RawChunkUsage {
+  prompt_tokens?: unknown;
+  completion_tokens?: unknown;
+  prompt_tokens_details?: { cached_tokens?: unknown };
+  cached_tokens?: unknown;
+  prompt_cache_hit_tokens?: unknown;
+}
+
+function extractChunkUsage(raw: unknown): RunnerUsage | null {
+  if (!raw || typeof raw !== "object") return null;
+  const u = raw as RawChunkUsage;
+  const promptTokens = typeof u.prompt_tokens === "number" && Number.isFinite(u.prompt_tokens) && u.prompt_tokens >= 0
+    ? u.prompt_tokens
+    : undefined;
+  const completionTokens = typeof u.completion_tokens === "number" && Number.isFinite(u.completion_tokens) && u.completion_tokens >= 0
+    ? u.completion_tokens
+    : undefined;
+  if (promptTokens === undefined && completionTokens === undefined) return null;
+  const rawCached =
+    u.prompt_tokens_details?.cached_tokens ??
+    u.cached_tokens ??
+    u.prompt_cache_hit_tokens;
+  const cachedTokens = typeof rawCached === "number" && Number.isFinite(rawCached) && rawCached >= 0
+    ? rawCached
+    : 0;
+  return {
+    promptTokens: promptTokens ?? 0,
+    completionTokens: completionTokens ?? 0,
+    cachedTokens,
+    usageSource: "provider",
+  };
+}
+
+function estimateWirePromptTokens(
+  working: OpenAI.ChatCompletionMessageParam[],
+  tools: OpenAI.ChatCompletionTool[] | undefined,
+): number {
+  let total = 0;
+  for (const msg of working) {
+    total += 4;
+    if (typeof msg.content === "string") {
+      total += estimateTokens(msg.content);
+    } else if (Array.isArray(msg.content)) {
+      for (const part of msg.content) {
+        if (part && typeof part === "object" && "text" in part && typeof (part as { text?: unknown }).text === "string") {
+          total += estimateTokens((part as { text: string }).text);
+        }
+      }
+    }
+    if (msg.role === "assistant" && "tool_calls" in msg && Array.isArray(msg.tool_calls)) {
+      for (const tc of msg.tool_calls) {
+        if (tc.type === "function") {
+          total += estimateTokens(tc.function.name) + estimateTokens(tc.function.arguments || "");
+        }
+      }
+    }
+  }
+  if (tools && tools.length > 0) {
+    try {
+      total += estimateTokens(JSON.stringify(tools));
+    } catch {
+      total += tools.length * 16;
+    }
+  }
+  return total;
+}
+
+function estimateRoundCompletionTokens(
+  roundText: string,
+  roundReasoning: string,
+  pending: Map<number, { id: string; name: string; args: string }>,
+): number {
+  let total = estimateTokens(roundText) + estimateTokens(roundReasoning);
+  for (const call of pending.values()) {
+    total += estimateTokens(call.name) + estimateTokens(call.args);
+  }
+  return total;
+}
 
 const BASE64_FIELD_KEY_RE = /^(base64|dataUrl|screenshot|imageData|pngBase64|jpegBase64)$/i;
 const DATA_IMAGE_BASE64_RE = /data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]{256,}/gi;
@@ -217,6 +298,16 @@ function fromOpenAIWorkingMessages(messages: OpenAI.ChatCompletionMessageParam[]
  */
 export class OpenAiRunner implements AgentRunner {
   readonly name = "openai";
+  /**
+   * 按 `(providerId, baseURL, model)` 缓存不支持 `stream_options.include_usage` 的 endpoint，
+   * 首次遇 HTTP 400 降级后后续轮次与同 endpoint 实例直接跳过 `stream_options`，避免重复 400。
+   */
+  private static readonly unsupportedStreamIncludeUsageEndpoints = new Set<string>();
+
+  static clearStreamIncludeUsageCache(): void {
+    OpenAiRunner.unsupportedStreamIncludeUsageEndpoints.clear();
+  }
+
   private client: OpenAI;
   private model: string;
   private maxTokens: number | undefined;
@@ -339,6 +430,12 @@ export class OpenAiRunner implements AgentRunner {
     let completed = false;
     let outputLimited = false;
     let calibrationFactor = 1;
+    let totalPromptTokens = 0;
+    let totalCompletionTokens = 0;
+    let totalCachedTokens = 0;
+    let allRoundsProviderUsage = true;
+    let hasUsage = false;
+    const endpointCacheKey = this.getStreamIncludeUsageCacheKey();
 
     callbacks.onThinking?.("...");
 
@@ -565,6 +662,8 @@ export class OpenAiRunner implements AgentRunner {
       let roundReasoning = "";
       let reasoningTotalChars = 0;
       let finishReason: string | undefined;
+      let roundProviderUsage: RunnerUsage | null = null;
+      let includeUsageFallbackAttempted = false;
 
       for (let streamAttempt = 0; ; streamAttempt++) {
         pending.clear();
@@ -572,6 +671,11 @@ export class OpenAiRunner implements AgentRunner {
         roundReasoning = "";
         reasoningTotalChars = 0;
         finishReason = undefined;
+        roundProviderUsage = null;
+
+        const requestIncludeUsage =
+          opts.providerCapabilities?.supportsStreamIncludeUsage !== false &&
+          !OpenAiRunner.unsupportedStreamIncludeUsageEndpoints.has(endpointCacheKey);
 
         let stream;
         try {
@@ -583,12 +687,23 @@ export class OpenAiRunner implements AgentRunner {
               ...(openaiTools ? { tools: openaiTools } : {}),
               ...(outputReserve ? { max_tokens: outputReserve } : {}),
               stream: true,
+              ...(requestIncludeUsage ? { stream_options: { include_usage: true } } : {}),
             },
             { signal: signal as RequestInit["signal"] | undefined },
           );
           if (reserved.length && live && !acknowledged) { await live.acknowledge(reserved.map(message => message.id)); acknowledged = true; }
         } catch (e) {
           if (signal?.aborted) break;
+          const status = (e as { status?: unknown } | undefined)?.status;
+          if (requestIncludeUsage && !includeUsageFallbackAttempted && status === 400) {
+            OpenAiRunner.unsupportedStreamIncludeUsageEndpoints.add(endpointCacheKey);
+            includeUsageFallbackAttempted = true;
+            console.warn(
+              `[Runner] OpenAI endpoint rejected stream_options.include_usage with HTTP 400 (${endpointCacheKey}); retrying immediately without stream_options`,
+            );
+            streamAttempt--;
+            continue;
+          }
           // 仅在已进入流式重试阶段时继续重试建连瞬断；首轮 create() 的网络重试由 OpenAI SDK maxRetries 处理。
           const transport = describeTransportError(e);
           if (streamAttempt > 0 && transport.isTransientDisconnect && streamAttempt < MAX_STREAM_RETRIES) {
@@ -650,6 +765,10 @@ export class OpenAiRunner implements AgentRunner {
           for await (const chunk of stream) {
             if (signal?.aborted) break;
             armIdleTimer(); // 收到任意 chunk：重置 idle 计时
+            const parsedUsage = extractChunkUsage(chunk.usage);
+            if (parsedUsage) {
+              roundProviderUsage = parsedUsage;
+            }
             const actualPrompt = chunk.usage?.prompt_tokens;
             if (estimatedInput && typeof actualPrompt === "number" && Number.isFinite(actualPrompt) && actualPrompt > estimatedInput) {
               calibrationFactor = Math.max(calibrationFactor, calibrationFactor * actualPrompt / estimatedInput);
@@ -742,6 +861,18 @@ export class OpenAiRunner implements AgentRunner {
       }
 
       if (signal?.aborted) break;
+      const roundUsage: RunnerUsage = roundProviderUsage ?? {
+        promptTokens: estimatedInput ?? estimateWirePromptTokens(working, openaiTools),
+        completionTokens: estimateRoundCompletionTokens(roundText, roundReasoning, pending),
+        cachedTokens: 0,
+        usageSource: "estimated",
+      };
+      totalPromptTokens += roundUsage.promptTokens;
+      totalCompletionTokens += roundUsage.completionTokens;
+      totalCachedTokens += roundUsage.cachedTokens;
+      if (roundUsage.usageSource !== "provider") allRoundsProviderUsage = false;
+      hasUsage = true;
+
       if (roundText) {
         finalText = previousRoundHadTools && finalText.trim().length > 0
           ? `${finalText}\n\n${roundText}`
@@ -857,15 +988,18 @@ export class OpenAiRunner implements AgentRunner {
           // deny/prompt（无审批通道时 fail-closed）/allow 三分支；未注入零回归。
           const policy = opts.policy;
           if (policy) {
+            const effectiveRole = opts.roleName && opts.roleName.trim().length > 0 ? opts.roleName : "agent";
+            const effectiveDomain: PolicyDomain = opts.resolveToolDomain?.(call.name, input) || "command";
+            const effectiveScope: WorkspaceScope = opts.workspaceScope ?? { roots: [], deniedPaths: [], allowedHosts: [] };
             const policyRequest: PolicyRequest = {
-              domain: "command",
+              domain: effectiveDomain,
               action: call.name,
               target: summarizeToolTarget(call.name, input),
-              role: "agent",
+              role: effectiveRole,
               context: { toolName: call.name, input },
               correlation: { track: "tool", id: randomUUID() },
             };
-            const decision = await policy.evaluate(policyRequest, { roots: [], deniedPaths: [], allowedHosts: [] });
+            const decision = await policy.evaluate(policyRequest, effectiveScope);
             if (decision.decision === "deny") {
               result = { success: false, data: null, error: `denied by policy: ${decision.reason}` };
             } else if (decision.decision === "prompt") {
@@ -944,7 +1078,11 @@ export class OpenAiRunner implements AgentRunner {
       // Round 边界挂起点（agent-runtime 检查点机制）：每轮结束时调用。
       // 未注入时零行为变化；注入时 runner 会 await（pause 挂起点）。
       if (opts.onRoundEnd) {
-        await opts.onRoundEnd({ round, messages: fromOpenAIWorkingMessages(working.slice(1)) });
+        await opts.onRoundEnd({
+          round,
+          messages: fromOpenAIWorkingMessages(working.slice(1)),
+          usage: roundUsage,
+        });
       }
       } finally {
         if (reserved.length && live && !acknowledged) await live.release(reserved.map(message => message.id), requestStarted ? "unknown" : "not_sent");
@@ -959,7 +1097,27 @@ export class OpenAiRunner implements AgentRunner {
       );
     }
 
-    return { finalText, toolCalls: recorded, finishReason: signal?.aborted ? "cancelled" : outputLimited ? "output_limit" : completed ? "completed" : "round_limit" };
+    return {
+      finalText,
+      toolCalls: recorded,
+      finishReason: signal?.aborted ? "cancelled" : outputLimited ? "output_limit" : completed ? "completed" : "round_limit",
+      ...(hasUsage
+        ? {
+            usage: {
+              promptTokens: totalPromptTokens,
+              completionTokens: totalCompletionTokens,
+              cachedTokens: totalCachedTokens,
+              usageSource: allRoundsProviderUsage ? "provider" : "estimated",
+            },
+          }
+        : {}),
+    };
+  }
+
+  private getStreamIncludeUsageCacheKey(): string {
+    const providerId = this.modelInfo?.providerId ?? this.name;
+    const baseURL = this.client.baseURL ?? "";
+    return `${providerId}::${baseURL}::${this.model}`;
   }
 
   private toOpenAITools(tools: RunnerTool[]): OpenAI.ChatCompletionTool[] | undefined {

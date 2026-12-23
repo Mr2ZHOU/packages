@@ -10,6 +10,44 @@ export { buildSystemPrompt, type BuildSystemPromptOptions } from "./system-promp
 export { platformToolRoutingHint } from "./platform-tool-routing.js";
 export { buildOrchestrationTools } from "./orchestration-tools.js";
 export { makeParallelTool } from "./tools/parallel.js";
+export { checkTokenBudget, type TokenBudgetCheck, type BudgetAdvisory } from "./token-budget.js";
+export { ScopedTodoStore } from "./todo-scope.js";
+export {
+  SwarmLlmGate,
+  DEFAULT_SWARM_MAX_CONCURRENT_LLM,
+  DEFAULT_SWARM_BASE_BACKOFF_MS,
+  DEFAULT_SWARM_MAX_BACKOFF_MS,
+  isSwarmRateLimitError,
+  extractRetryAfterMs,
+  type SwarmLlmGateOptions,
+  type SwarmLlmGateStats,
+  type SwarmLlmGateBackoffEvent,
+} from "./swarm-llm-gate.js";
+export {
+  SwarmBudgetLedger,
+  SwarmBudgetExceededError,
+  DEFAULT_SWARM_WARN_RATIO,
+  DEFAULT_SWARM_DOWNGRADE_RATIO,
+  DEFAULT_SWARM_HARD_CAP_RATIO,
+  type SwarmBudgetTier,
+  type SwarmBudgetRoleKind,
+  type SwarmBudgetSnapshot,
+  type SwarmBudgetTierEvent,
+  type SwarmBudgetLedgerOptions,
+  type RecordUsageMeta,
+} from "./swarm-budget-ledger.js";
+export {
+  runReadOnlySwarm,
+  type SwarmWorkspaceMode,
+  type SwarmWorkerStatus,
+  type SwarmWorkerTask,
+  type SwarmWorkerContext,
+  type SwarmWorkerOutput,
+  type SwarmWorkerResult,
+  type SwarmWorkerEvent,
+  type RunReadOnlySwarmOptions,
+  type SwarmRunResult,
+} from "./readonly-swarm.js";
 export type { OrchestrationCtx, OrchestratorLike, RunRoleParams, RunRoleResult, OrchestrationEventNoDepth } from "./types.js";
 export type { OrchestratorRole, OrchestratorRule, OrchestratorSkill, OrchestratorCommand } from "./role-contract.js";
 // Phase 4: HITL refinement
