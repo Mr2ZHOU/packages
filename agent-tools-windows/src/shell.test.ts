@@ -81,6 +81,32 @@ describe("Windows shell executor cleanup", () => {
     assert.equal(decoded, cmd);
   });
 
+  test("execute injects PYTHONUNBUFFERED=1 and PYTHONUTF8=1 by default while allowing explicit overrides", async () => {
+    const seenEnvs: Array<NodeJS.ProcessEnv | undefined> = [];
+    const executor = createWindowsShellExecutor({
+      spawnProcess: ((_cmd: string, _args: readonly string[], opts?: { env?: NodeJS.ProcessEnv }) => {
+        seenEnvs.push(opts?.env);
+        return nodeSpawn("/bin/sh", ["-c", "exit 0"], { stdio: ["ignore", "pipe", "pipe"] });
+      }) as typeof nodeSpawn,
+    });
+    const prevUnbuf = process.env.PYTHONUNBUFFERED;
+    const prevUtf8 = process.env.PYTHONUTF8;
+    delete process.env.PYTHONUNBUFFERED;
+    delete process.env.PYTHONUTF8;
+    try {
+      await executor.run("python -V", 5_000, 0);
+      assert.equal(seenEnvs[0]?.PYTHONUNBUFFERED, "1");
+      assert.equal(seenEnvs[0]?.PYTHONUTF8, "1");
+
+      await executor.run("python -V", 5_000, 0, undefined, undefined, { PYTHONUNBUFFERED: "0", PYTHONUTF8: "0" });
+      assert.equal(seenEnvs[1]?.PYTHONUNBUFFERED, "0");
+      assert.equal(seenEnvs[1]?.PYTHONUTF8, "0");
+    } finally {
+      if (prevUnbuf === undefined) delete process.env.PYTHONUNBUFFERED; else process.env.PYTHONUNBUFFERED = prevUnbuf;
+      if (prevUtf8 === undefined) delete process.env.PYTHONUTF8; else process.env.PYTHONUTF8 = prevUtf8;
+    }
+  });
+
   test("decodeWindowsOutput decodes BOM-less UTF-16LE (wsl.exe), UTF-8, and GBK cleanly", () => {
     const wslMsg = "不存在具有所提供名称的分发。\r\n错误代码: Wsl/Service/WSL_E_DISTRO_NOT_FOUND\r\n";
     assert.equal(decodeWindowsOutput(Buffer.from(wslMsg, "utf16le")), wslMsg);

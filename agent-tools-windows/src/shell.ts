@@ -159,6 +159,8 @@ export function createWindowsShellExecutor(deps: WindowsShellExecutorDeps = {}):
       const childEnv: NodeJS.ProcessEnv = {
         ...process.env,
         ...(process.env.WSL_UTF8 === undefined ? { WSL_UTF8: "1" } : {}),
+        ...(process.env.PYTHONUNBUFFERED === undefined ? { PYTHONUNBUFFERED: "1" } : {}),
+        ...(process.env.PYTHONUTF8 === undefined ? { PYTHONUTF8: "1" } : {}),
         ...(env ?? {}),
       };
       const child = spawnProcess(command, args, {

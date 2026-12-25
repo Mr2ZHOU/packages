@@ -17,6 +17,18 @@
       "import": "./dist/file-ops.js",
       "require": "./dist/file-ops.js",
       "default": "./dist/file-ops.js"
+    },
+    "./archive-ops": {
+      "types": "./dist/archive-ops.d.ts",
+      "import": "./dist/archive-ops.js",
+      "require": "./dist/archive-ops.js",
+      "default": "./dist/archive-ops.js"
+    },
+    "./log-query": {
+      "types": "./dist/log-query.d.ts",
+      "import": "./dist/log-query.js",
+      "require": "./dist/log-query.js",
+      "default": "./dist/log-query.js"
     }
   },
   "files": [
@@ -25,7 +37,7 @@
   ],
   "scripts": {
     "build": "tsc -b",
-    "test": "npm run build",
+    "test": "tsc -b && node --test --test-isolation=none dist/archive-log-tools.test.js",
     "clean": "rm -rf dist .tsbuildinfo"
   },
   "dependencies": {
@@ -38,11 +50,13 @@
     "@vscode/ripgrep": "^1.18.0",
     "linkedom": "^0.18.12",
     "ssh2": "^1.17.0",
-    "yaml": "^2.8.0"
+    "yaml": "^2.8.0",
+    "yauzl": "^2.10.0"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
     "@types/ssh2": "^1.15.5",
+    "@types/yauzl": "^2.10.3",
     "typescript": "^5.8.0"
   }
 }

@@ -13,6 +13,26 @@ import type { RemoteEnvironment, RemoteShellResolver } from "../remote/types.js"
 
 export { shellDescription };
 
+const WINDOWS_PYTHON_CMD_RE = /(?:^|[\s;&|()])(?:python3?(?:\.exe)?|py(?:\.exe)?)(?=\s|$)/i;
+const WINDOWS_STORE_PYTHON_OUTPUT_RE = /Microsoft Store|App Execution Aliases|WindowsApps[\\/]python/i;
+
+export function buildWindowsPythonFailureHint(options: {
+  command: string;
+  output: string;
+  exitCode: number | null;
+  idleTimedOut: boolean;
+  isWindowsPowerShell: boolean;
+}): string | null {
+  if (!options.isWindowsPowerShell || !WINDOWS_PYTHON_CMD_RE.test(options.command)) return null;
+  if (options.exitCode === 9009 || WINDOWS_STORE_PYTHON_OUTPUT_RE.test(options.output)) {
+    return "Hint: Windows `python` appears to hit the Microsoft Store app execution alias stub (WindowsApps\\python.exe) instead of a real Python runtime. For reading ZIP archives or analyzing logs, use the built-in read-only `archive_list` / `archive_read` / `log_query` tools (no Python required), or invoke an explicit Python executable path.";
+  }
+  if (options.idleTimedOut) {
+    return "Hint: The Windows Python command produced no stdout/stderr before `idleTimeoutMs` expired (possibly stalled on input, Store alias, or a long silent scan). For inspecting ZIP files or aggregating logs, prefer the built-in `archive_list` / `archive_read` / `log_query` tools; otherwise flush progress (`python -u` / `flush=True`) or raise `idleTimeoutMs`.";
+  }
+  return null;
+}
+
 const MAX_OUTPUT = 16000;
 const DEFAULT_TIMEOUT = 300_000;
 const MAX_TIMEOUT = 1_800_000;
@@ -295,7 +315,14 @@ export function createShellTool(optsOrCtx: CreateShellToolOptions | ToolFactoryC
           && /SyntaxError|unterminated string|ParserError|MissingEndQuote|UnexpectedToken/i.test(output)
             ? "Hint: PowerShell does not treat \\\" as an escape inside double-quoted strings. Pass inline code via 'stdin' (e.g. command: 'python -', stdin: '...') or use a PowerShell single-quoted here-string (@'\\n...\\n'@) via 'script'."
             : null;
-        const hint = [explorationHint, psQuotingHint].filter(Boolean).join("\n") || null;
+        const winPythonHint = buildWindowsPythonFailureHint({
+          command: approvalContent,
+          output,
+          exitCode: res.exitCode,
+          idleTimedOut: Boolean(res.idleTimedOut),
+          isWindowsPowerShell: !isRemote && activeExecutor.kind === "powershell",
+        });
+        const hint = [explorationHint, psQuotingHint, winPythonHint].filter(Boolean).join("\n") || null;
         const outputWithHint = hint ? `${output}\n\n${hint}` : output;
         const label = effectiveScript
           ? (script ? "script" : "command (auto-routed to script)")

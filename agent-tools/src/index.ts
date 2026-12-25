@@ -18,7 +18,47 @@ export { BuiltinProvider, type BuiltinProviderOptions } from "./providers/builti
 export { CliProvider, renderArgsTemplate, type CliToolDef } from "./providers/cli.js";
 
 export { createFileTools } from "./tools/file.js";
-export { createShellTool } from "./tools/shell.js";
+export {
+  createArchiveTools,
+  createArchiveListTool,
+  createArchiveReadTool,
+  createLogQueryTool,
+  type CreateArchiveToolsOptions,
+} from "./tools/archive.js";
+export {
+  listArchiveEntries,
+  readArchiveEntry,
+  visitZipEntries,
+  streamByteStreamLines,
+  isSafeArchiveEntryName,
+  isZipPath,
+  isGzipPath,
+  detectTextEncoding,
+  decodeTextBuffer,
+  DEFAULT_ARCHIVE_MAX_ENTRIES,
+  DEFAULT_ARCHIVE_PAGE_MAX_BYTES,
+  DEFAULT_ARCHIVE_SCAN_MAX_BYTES,
+  HARD_ARCHIVE_SCAN_MAX_BYTES,
+  type ArchiveEncoding,
+  type ArchiveEntryInfo,
+  type ArchiveListOptions,
+  type ArchiveListResult,
+  type ArchiveReadOptions,
+  type ArchiveReadResult,
+} from "./archive-ops.js";
+export {
+  queryLogs,
+  compileSafeRegex,
+  compileSimpleGlob,
+  extractLineTimestamp,
+  type LogQueryTimeRange,
+  type LogQueryOptions,
+  type LogQueryMatch,
+  type LogQueryGroupSummary,
+  type LogQuerySourceSummary,
+  type LogQueryResult,
+} from "./log-query.js";
+export { createShellTool, buildWindowsPythonFailureHint } from "./tools/shell.js";
 export { createSearchTools } from "./tools/search.js";
 export { TodoStore, createTodoTools, resetTodos, getTodos, setTodosChangeListener } from "./tools/todo.js";
 export type { TodoItem, TodoStatus } from "./tools/todo.js";
