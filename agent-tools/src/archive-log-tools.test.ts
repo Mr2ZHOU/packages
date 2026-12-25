@@ -268,6 +268,32 @@ test("log_query enforces scan byte cap, safe regex guard, and tool wrapper valid
     const okRes = await queryTool.execute({ paths: [bigLog], pattern: "req-big", maxMatches: 5 });
     assert.equal(okRes.success, true);
     assert.equal((okRes.data as { matches: unknown[] }).matches.length, 5);
+
+    // archive_read auto-selects sole member for single-file ZIP and lists available members for multi-file ZIP
+    const readTool = tools.find(t => t.definition.name === "archive_read")!;
+    const singleZip = join(dir, "single.zip");
+    const multiZip = join(dir, "multi.zip");
+    writeFileSync(singleZip, buildZipBuffer([{ name: "logs/only.log", data: Buffer.from("hello-single-line\nsecond-line\n", "utf8"), compress: true }]));
+    writeFileSync(multiZip, buildZipBuffer([
+      { name: "logs/a.log", data: Buffer.from("alpha\n", "utf8"), compress: true },
+      { name: "logs/b.log", data: Buffer.from("beta\n", "utf8"), compress: true },
+    ]));
+
+    const singleRead = await readTool.execute({ path: singleZip });
+    assert.equal(singleRead.success, true);
+    assert.equal((singleRead.data as { entry: string; content: string }).entry, "logs/only.log");
+    assert.match((singleRead.data as { content: string }).content, /hello-single-line/);
+
+    const multiMissingEntry = await readTool.execute({ path: multiZip });
+    assert.equal(multiMissingEntry.success, false);
+    assert.match(multiMissingEntry.error ?? "", /请提供要读取的 ZIP 成员路径（entry）/);
+    assert.match(multiMissingEntry.error ?? "", /logs\/a\.log/);
+    assert.match(multiMissingEntry.error ?? "", /logs\/b\.log/);
+
+    // Alias tolerance (member / entryPath)
+    const aliasRead = await readTool.execute({ path: multiZip, member: "logs/b.log" });
+    assert.equal(aliasRead.success, true);
+    assert.match((aliasRead.data as { content: string }).content, /beta/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

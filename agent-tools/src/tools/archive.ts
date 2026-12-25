@@ -98,7 +98,7 @@ export function createArchiveReadTool(options: CreateArchiveToolsOptions = {}): 
     definition: {
       name: "archive_read",
       description:
-        "Read-only tool to stream paginated lines (or tail lines) from a text member inside a local .zip or .gz archive without Shell/Python or unpacking to disk. Auto-detects UTF-8, UTF-16LE, and GB18030 encoding; caps each page to 64 KiB.",
+        "Read-only tool to stream paginated lines (or tail lines) from a text member inside a local .zip or .gz archive without Shell/Python or unpacking to disk. Auto-detects UTF-8, UTF-16LE, and GB18030 encoding; caps each page to 64 KiB. For multi-file .zip archives, call archive_list first and pass the member path in `entry` (single-file .zip and .gz auto-select the sole member); to search or aggregate across multiple members/ZIPs directly, prefer `log_query`.",
       input_schema: {
         type: "object",
         properties: {
@@ -108,7 +108,7 @@ export function createArchiveReadTool(options: CreateArchiveToolsOptions = {}): 
           },
           entry: {
             type: "string",
-            description: "Member path inside the ZIP archive (from archive_list). Optional for .gz.",
+            description: "Member path inside a multi-file ZIP archive (from archive_list). Optional for single-file .zip and .gz.",
           },
           startLine: {
             type: "number",
@@ -134,7 +134,13 @@ export function createArchiveReadTool(options: CreateArchiveToolsOptions = {}): 
     execute: async (params): Promise<ToolResult> => {
       try {
         const absPath = await resolveAndValidatePath(params.path as string, options);
-        const entry = typeof params.entry === "string" ? params.entry : undefined;
+        const rawEntry =
+          typeof params.entry === "string" ? params.entry
+          : typeof params.entryPath === "string" ? params.entryPath
+          : typeof params.member === "string" ? params.member
+          : typeof params.file === "string" ? params.file
+          : undefined;
+        const entry = rawEntry;
         const startLine = typeof params.startLine === "number" ? params.startLine : undefined;
         const limit = typeof params.limit === "number" ? params.limit : undefined;
         const tail = params.tail === true;

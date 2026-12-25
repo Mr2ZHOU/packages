@@ -843,20 +843,41 @@ export async function readArchiveEntry(
     throw new Error("仅支持读取 .zip 或单文件 .gz 归档成员");
   }
 
+  let targetEntry: string;
   if (!entryName || !entryName.trim()) {
-    throw new Error("请提供要读取的 ZIP 成员路径（entry）");
+    const listed = await listArchiveEntries(filePath, {
+      maxEntries: 50,
+      signal: options.signal,
+      noFollow: options.noFollow,
+    });
+    const fileEntries = listed.entries.filter(e => !e.isDirectory);
+    if (fileEntries.length === 0) {
+      throw new Error("ZIP 归档为空，不包含可读取的文件成员");
+    }
+    if (fileEntries.length === 1 && !listed.truncated) {
+      targetEntry = fileEntries[0]!.path;
+    } else {
+      const preview = fileEntries.slice(0, 20).map(e => e.path).join(", ");
+      const countLabel = `${fileEntries.length}${listed.truncated ? "+" : ""}`;
+      throw new Error(
+        `请提供要读取的 ZIP 成员路径（entry）。该 ZIP 包含 ${countLabel} 个文件成员：${preview}（请指定其中一个作为 entry，或先用 archive_list 查看完整清单 / 用 log_query 跨成员检索）`,
+      );
+    }
+  } else {
+    const checkedRequested = isSafeArchiveEntryName(entryName.trim());
+    if (!checkedRequested.safe || !checkedRequested.normalized || checkedRequested.isDirectory) {
+      throw new Error(checkedRequested.reason ?? "无效的 ZIP 成员路径");
+    }
+    targetEntry = checkedRequested.normalized;
   }
-  const checkedRequested = isSafeArchiveEntryName(entryName.trim());
-  if (!checkedRequested.safe || !checkedRequested.normalized || checkedRequested.isDirectory) {
-    throw new Error(checkedRequested.reason ?? "无效的 ZIP 成员路径");
-  }
-  const targetEntry = checkedRequested.normalized;
 
   let result: ArchiveReadResult | undefined;
+  const availablePreview: string[] = [];
   await visitZipEntries(
     filePath,
     { signal: options.signal, noFollow: options.noFollow },
     async (entry, openStream) => {
+      if (availablePreview.length < 10) availablePreview.push(entry.path);
       if (entry.path !== targetEntry) return true;
       const stream = await openStream();
       result = await readFromStream(stream, entry.path, entry.uncompressedSize, entry.compressedSize);
@@ -865,7 +886,8 @@ export async function readArchiveEntry(
   );
 
   if (!result) {
-    throw new Error(`ZIP 归档中未找到成员：${targetEntry}`);
+    const hint = availablePreview.length > 0 ? `；可用成员示例：${availablePreview.join(", ")}` : "";
+    throw new Error(`ZIP 归档中未找到成员：${targetEntry}${hint}`);
   }
   return result;
 }
