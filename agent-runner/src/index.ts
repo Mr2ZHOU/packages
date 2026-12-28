@@ -17,7 +17,7 @@ import { OpenAiRunner } from "./openai-runner.js";
 
 export { SdkRunner, OpenAiRunner };
 export type { SdkRunnerOptions } from "./sdk-runner.js";
-export { estimateRequestBudget, type RequestBudget, type RequestBudgetInput } from "./request-budget.js";
+export { estimateRequestBudget, type ObservedPromptUsage, type RequestBudget, type RequestBudgetInput } from "./request-budget.js";
 export { buildSdkEnv, type SdkEnvOptions } from "./env.js";
 export {
   createRunner,

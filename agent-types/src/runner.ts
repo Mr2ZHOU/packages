@@ -178,7 +178,7 @@ export interface RunOptions {
   /** 外部 UI / Proxy 注入的 Ask User 服务；未注入时使用兼容 fallback。 */
   askUser?: AskUserBridge;
   /** Enable per-run confirmed compaction with an atomic working-view commit. */
-  contextControl?: { threshold?: number; commit(messages: RunnerMessage[]): Promise<void> };
+  contextControl?: { threshold?: number; maxCompactions?: number; commit(messages: RunnerMessage[]): Promise<void> };
   /**
    * 统一安全策略引擎（agent-security-impl）：门控卡点上移到调度层。
    *
