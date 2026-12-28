@@ -36,6 +36,8 @@ import { StringDecoder } from "node:string_decoder";
  */
 
 const isWindows = process.platform === "win32";
+/** Absolute per-process capture ceiling (64 MiB) so V8 string limits can never throw RangeError. */
+const HARD_MAX_CAPTURE_BYTES = 64 * 1024 * 1024;
 const activeManagedChildren = new Set<ChildProcessWithoutNullStreams>();
 
 function killManagedChild(child: ChildProcessWithoutNullStreams, signal: NodeJS.Signals): void {
@@ -235,14 +237,16 @@ export function runManagedProcess(
       killManagedChild(child, signal);
     };
 
-    /** 把 stdout/stderr 立即关掉、释放 fd，防止子树死前继续往父写。 */
+    /** 把 stdout/stderr 立即解绑并关掉、释放 fd，防止子树死前继续往父写导致内存暴涨。 */
     const detachStreams = () => {
       try {
+        child.stdout?.removeAllListeners("data");
         child.stdout?.destroy();
       } catch {
         /* ignore */
       }
       try {
+        child.stderr?.removeAllListeners("data");
         child.stderr?.destroy();
       } catch {
         /* ignore */
@@ -255,11 +259,17 @@ export function runManagedProcess(
       if (killEscalateTimer) clearTimeout(killEscalateTimer);
     };
 
+    const escalateKill = () => {
+      killTree("SIGTERM");
+      killEscalateTimer = setTimeout(() => killTree("SIGKILL"), killGraceMs);
+      killEscalateTimer.unref?.();
+    };
+
     const onTotalTimeout = () => {
       if (resolved) return;
       timedOut = true;
-      killTree("SIGTERM");
-      killEscalateTimer = setTimeout(() => killTree("SIGKILL"), killGraceMs);
+      clearTimers();
+      escalateKill();
       detachStreams();
       finalize({
         success: false,
@@ -277,8 +287,8 @@ export function runManagedProcess(
     const onIdleTimeout = () => {
       if (resolved) return;
       idleTimedOut = true;
-      killTree("SIGTERM");
-      killEscalateTimer = setTimeout(() => killTree("SIGKILL"), killGraceMs);
+      clearTimers();
+      escalateKill();
       detachStreams();
       finalize({
         success: false,
@@ -295,20 +305,41 @@ export function runManagedProcess(
 
     const timer = setTimeout(onTotalTimeout, opts.timeoutMs);
     const armIdleTimer = () => {
-      if (idleTimeoutMs <= 0) return;
+      if (idleTimeoutMs <= 0 || resolved) return;
       if (idleTimer) clearTimeout(idleTimer);
       idleTimer = setTimeout(onIdleTimeout, idleTimeoutMs);
     };
     armIdleTimer();
 
+    const effectiveCap =
+      maxOutputBytes > 0
+        ? Math.min(maxOutputBytes, HARD_MAX_CAPTURE_BYTES)
+        : HARD_MAX_CAPTURE_BYTES;
+
     const onChunk = (which: "stdout" | "stderr", chunk: Buffer) => {
-      if (which === "stdout") stdout += stdoutDecoder.write(chunk);
-      else stderr += stderrDecoder.write(chunk);
+      if (resolved || overflowed || timedOut || idleTimedOut) return;
+      const remaining = Math.max(0, effectiveCap - totalBytes);
       totalBytes += chunk.length;
       lastOutputAt = Date.now();
-      armIdleTimer(); // 续命 idle 计时器
-      if (maxOutputBytes > 0 && totalBytes > maxOutputBytes && !overflowed && !timedOut && !idleTimedOut) {
+
+      if (remaining > 0) {
+        const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
+        try {
+          if (which === "stdout") stdout += stdoutDecoder.write(slice);
+          else stderr += stderrDecoder.write(slice);
+        } catch {
+          // Guard against V8 RangeError: Invalid string length — trigger overflow cleanly instead of crashing main process.
+          totalBytes = effectiveCap + 1;
+        }
+      }
+
+      if (totalBytes > effectiveCap) {
         overflowed = true;
+        clearTimers();
+        escalateKill();
+        detachStreams();
+        try { stdout += stdoutDecoder.end(); } catch { /* ignore */ }
+        try { stderr += stderrDecoder.end(); } catch { /* ignore */ }
         finalize({
           success: false,
           stdout,
@@ -320,7 +351,10 @@ export function runManagedProcess(
           overflowed: true,
           bytesOut: totalBytes,
         });
+        return;
       }
+
+      armIdleTimer(); // 续命 idle 计时器
     };
 
     child.stdout?.on("data", (d: Buffer) => onChunk("stdout", d));
@@ -347,8 +381,8 @@ export function runManagedProcess(
       activeManagedChildren.delete(child);
       clearTimers();
       if (resolved) return; // 超时/溢出已 resolve 过
-      stdout += stdoutDecoder.end();
-      stderr += stderrDecoder.end();
+      try { stdout += stdoutDecoder.end(); } catch { /* ignore */ }
+      try { stderr += stderrDecoder.end(); } catch { /* ignore */ }
       finalize({
         success: !timedOut && !idleTimedOut && !overflowed && code === 0,
         stdout,

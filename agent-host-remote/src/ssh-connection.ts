@@ -141,14 +141,34 @@ export class SshConnection {
       client.exec(command, (err, stream) => {
         if (err) return reject(err);
         let out = "";
+        let outBytes = 0;
+        let overflowed = false;
+        const maxExecBytes = 16 * 1024 * 1024;
         let exitCode: number | null = null;
         let exitSignal: string | undefined;
-        stream.on("data", (chunk: Buffer) => { out += chunk.toString("utf8"); });
-        stream.stderr.on("data", (chunk: Buffer) => { out += chunk.toString("utf8"); });
+        const append = (chunk: Buffer) => {
+          if (overflowed) return;
+          const remaining = maxExecBytes - outBytes;
+          if (remaining <= 0) {
+            overflowed = true;
+            try { stream.destroy(); } catch { /* ignore */ }
+            return;
+          }
+          const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
+          outBytes += slice.length;
+          try { out += slice.toString("utf8"); } catch { overflowed = true; }
+          if (chunk.length > remaining) {
+            overflowed = true;
+            try { stream.destroy(); } catch { /* ignore */ }
+          }
+        };
+        stream.on("data", append);
+        stream.stderr.on("data", append);
         stream.on("exit", (code: number | null, signal?: string) => { exitCode = code; exitSignal = signal; });
         stream.on("error", reject);
         stream.on("close", () => {
-          if (exitCode === 0 && !exitSignal) resolve(out);
+          if (overflowed) reject(new Error("SSH command output exceeded 16 MiB limit"));
+          else if (exitCode === 0 && !exitSignal) resolve(out);
           else reject(new SshCommandError(exitCode, exitSignal));
         });
       });

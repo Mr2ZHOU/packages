@@ -157,8 +157,8 @@ function execRemote(
     const finalize = () => {
       if (resolved) return;
       resolved = true;
-      stdout += stdoutDecoder.end();
-      stderr += stderrDecoder.end();
+      try { stdout += stdoutDecoder.end(); } catch { /* ignore */ }
+      try { stderr += stderrDecoder.end(); } catch { /* ignore */ }
       clearTimers();
       const now = Date.now();
       resolve({
@@ -236,20 +236,29 @@ function execRemote(
     };
 
     const onChunk = (which: "stdout" | "stderr", chunk: Buffer) => {
-      if (resolved || terminating) return;
-      if (which === "stdout") stdout += stdoutDecoder.write(chunk);
-      else stderr += stderrDecoder.write(chunk);
+      if (resolved || terminating || overflowed) return;
+      const cap = MAX_OUTPUT_BYTES > 0 ? MAX_OUTPUT_BYTES : 64 * 1024 * 1024;
+      const remaining = Math.max(0, cap - totalBytes);
       totalBytes += chunk.length;
       lastOutputAt = Date.now();
-      armIdleTimer();
-      if (maxOutputBytesExceeded(totalBytes) && !overflowed && !timedOut && !idleTimedOut) {
-        overflowed = true;
-        beginTermination();
+      if (remaining > 0) {
+        const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
+        try {
+          if (which === "stdout") stdout += stdoutDecoder.write(slice);
+          else stderr += stderrDecoder.write(slice);
+        } catch {
+          totalBytes = cap + 1;
+        }
       }
+      if (totalBytes > cap && !overflowed && !timedOut && !idleTimedOut) {
+        overflowed = true;
+        try { channel?.removeAllListeners("data"); } catch { /* ignore */ }
+        try { channel?.stderr?.removeAllListeners("data"); } catch { /* ignore */ }
+        beginTermination();
+        return;
+      }
+      armIdleTimer();
     };
-
-    const maxOutputBytesExceeded = (bytes: number): boolean =>
-      MAX_OUTPUT_BYTES > 0 && bytes > MAX_OUTPUT_BYTES;
 
     totalTimer = setTimeout(onTotalTimeout, timeoutMs);
 

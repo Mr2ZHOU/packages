@@ -37,7 +37,7 @@
   ],
   "scripts": {
     "build": "tsc -b",
-    "test": "tsc -b && node --test --test-isolation=none dist/archive-log-tools.test.js",
+    "test": "tsc -b && node --test --test-isolation=none dist/archive-log-tools.test.js dist/shared/run-process.test.js",
     "clean": "rm -rf dist .tsbuildinfo"
   },
   "dependencies": {
