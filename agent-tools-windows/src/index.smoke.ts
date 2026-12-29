@@ -5,6 +5,6 @@ const search = { grep: async () => ({ matches: [], total: 0, offset: 0, hasMore:
 if (createWindowsEnvironment({ id: "win", shell: noop, file: ops, search }).platform !== "windows") throw new Error("windows environment mismatch");
 if (normalizeWindowsPath("C:/work/file.ts") !== "C:\\work\\file.ts") throw new Error("windows path mismatch");
 if (process.platform === "win32") {
-	const result = await (await import("./shell.js")).windowsShellExecutor.run("Write-Output windows-ok", 3000, 1000);
+	const result = await (await import("./shell.js")).windowsShellExecutor.run("Write-Output windows-ok", 15000, 10000);
 	if (!result.success || !result.output.includes("windows-ok")) throw new Error(`windows shell execution failed: ${result.output}`);
 }

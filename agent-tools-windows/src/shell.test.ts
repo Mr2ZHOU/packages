@@ -11,12 +11,12 @@ describe("Windows shell executor cleanup", () => {
     let spawnedChild: ChildProcess | undefined;
 
     const executor = createWindowsShellExecutor({
-      defaultShell: "/bin/sh",
+      defaultShell: process.execPath,
       spawnProcess: ((_cmd: string, _args: readonly string[], opts?: { cwd?: string | URL }) => {
         seenCwds.push(opts?.cwd);
-        spawnedChild = nodeSpawn("/bin/sh", ["-c", "sleep 30"], {
+        spawnedChild = nodeSpawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], {
           cwd: typeof opts?.cwd === "string" ? opts.cwd : undefined,
-          detached: true,
+          detached: process.platform !== "win32",
           stdio: ["ignore", "pipe", "pipe"],
         });
         return spawnedChild;
@@ -38,11 +38,11 @@ describe("Windows shell executor cleanup", () => {
     let spawnedChild: ChildProcess | undefined;
 
     const executor = createWindowsShellExecutor({
-      defaultShell: "/bin/sh",
+      defaultShell: process.execPath,
       spawnProcess: ((_cmd: string, _args: readonly string[], opts?: { cwd?: string | URL }) => {
-        spawnedChild = nodeSpawn("/bin/sh", ["-c", "sleep 30"], {
+        spawnedChild = nodeSpawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], {
           cwd: typeof opts?.cwd === "string" ? opts.cwd : undefined,
-          detached: true,
+          detached: process.platform !== "win32",
           stdio: ["ignore", "pipe", "pipe"],
         });
         return spawnedChild;
@@ -70,7 +70,7 @@ describe("Windows shell executor cleanup", () => {
     const executor = createWindowsShellExecutor({
       spawnProcess: ((_cmd: string, args: readonly string[]) => {
         capturedArgs = args;
-        return nodeSpawn("/bin/sh", ["-c", "exit 0"], { stdio: ["ignore", "pipe", "pipe"] });
+        return nodeSpawn(process.execPath, ["-e", "process.exit(0)"], { stdio: ["ignore", "pipe", "pipe"] });
       }) as typeof nodeSpawn,
     });
     const result = await executor.run(cmd, 5_000, 0);
@@ -86,7 +86,7 @@ describe("Windows shell executor cleanup", () => {
     const executor = createWindowsShellExecutor({
       spawnProcess: ((_cmd: string, _args: readonly string[], opts?: { env?: NodeJS.ProcessEnv }) => {
         seenEnvs.push(opts?.env);
-        return nodeSpawn("/bin/sh", ["-c", "exit 0"], { stdio: ["ignore", "pipe", "pipe"] });
+        return nodeSpawn(process.execPath, ["-e", "process.exit(0)"], { stdio: ["ignore", "pipe", "pipe"] });
       }) as typeof nodeSpawn,
     });
     const prevUnbuf = process.env.PYTHONUNBUFFERED;

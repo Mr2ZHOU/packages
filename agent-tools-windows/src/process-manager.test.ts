@@ -12,7 +12,7 @@ import { WindowsProcessManager } from "./process-manager.js";
 describe("WindowsProcessManager（taskkill 桩注入）", () => {
   test("spawn → wait → exitInfo（正常退出）", async () => {
     const pm = new WindowsProcessManager();
-    const handle = await pm.spawn({ cmd: "true" });
+    const handle = await pm.spawn({ cmd: process.execPath, args: ["-e", "process.exit(0)"] });
     const info = await handle.wait();
     assert.equal(info.exitCode, 0);
   });
@@ -31,7 +31,7 @@ describe("WindowsProcessManager（taskkill 桩注入）", () => {
         }
       }
     };
-    const handle = await pm.spawn({ cmd: "sleep", args: ["30"], killGraceMs: 200 });
+    const handle = await pm.spawn({ cmd: process.execPath, args: ["-e", "setTimeout(() => {}, 30000)"], killGraceMs: 200 });
     await handle.kill();
     const info = await handle.wait();
     assert.ok(calls.some((c) => !c.force), "gentle taskkill called");
@@ -41,7 +41,7 @@ describe("WindowsProcessManager（taskkill 桩注入）", () => {
 
   test("kill 幂等：exited 后 kill 为 no-op", async () => {
     const pm = new WindowsProcessManager();
-    const handle = await pm.spawn({ cmd: "true" });
+    const handle = await pm.spawn({ cmd: process.execPath, args: ["-e", "process.exit(0)"] });
     await handle.wait();
     await handle.kill();
     assert.ok(true);
@@ -56,8 +56,8 @@ describe("WindowsProcessManager（taskkill 桩注入）", () => {
         }
       }
     };
-    const h1 = await pm.spawn({ cmd: "sleep", args: ["30"], killGraceMs: 200 });
-    const h2 = await pm.spawn({ cmd: "sleep", args: ["30"], killGraceMs: 200 });
+    const h1 = await pm.spawn({ cmd: process.execPath, args: ["-e", "setTimeout(() => {}, 30000)"], killGraceMs: 200 });
+    const h2 = await pm.spawn({ cmd: process.execPath, args: ["-e", "setTimeout(() => {}, 30000)"], killGraceMs: 200 });
     await pm.killAll();
     await Promise.all([h1.wait(), h2.wait()]);
     assert.ok(h1.exitInfo && h2.exitInfo, "all killed");

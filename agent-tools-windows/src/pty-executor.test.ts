@@ -4,13 +4,52 @@
 import { test, describe } from "node:test";
 import { strict as assert } from "node:assert";
 import { NodePtyExecutor } from "./pty-executor.js";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 
 const IS_WINDOWS = process.platform === "win32";
+
+/** Strip ANSI CSI/OSC/2-byte escape sequences and CR/LF line wraps from ConPTY output. */
+function stripTerminalNoise(text: string): string {
+  return text
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
+    .replace(/\x1b[@-Z\\-_]/g, "")
+    .replace(/[\r\n]+/g, "");
+}
+
+/** Collect both original and OS-canonical (long) paths to handle Windows 8.3 short paths (e.g. RUNNER~1). */
+function expectedWorkspacePaths(directory: string): string[] {
+  const candidates = new Set<string>();
+  const add = (p: string) => {
+    const trimmed = p.replace(/[\\/]+$/, "");
+    if (trimmed) candidates.add(trimmed.toLowerCase());
+  };
+  add(directory);
+  try {
+    add(realpathSync.native(directory));
+  } catch {
+    /* ignore */
+  }
+  return [...candidates];
+}
+
+test("stripTerminalNoise removes ConPTY ANSI escapes and line wraps for workspace matching", () => {
+  const noisy =
+    "\x1b]0;C:\\Windows\\System32\\powershell.exe\x07\x1b[?25l" +
+    "STUDIO_PS_COMMAND_OK\r\n" +
+    "\x1b[0mSTUDIO_CWD=C:\\Users\\runneradmin\\AppData\\Local\\Temp\\\r\n" +
+    "studio-powershell-abc123\x1b[K\r\n";
+  const cleaned = stripTerminalNoise(noisy).toLowerCase();
+  assert.ok(cleaned.includes("studio_ps_command_ok"));
+  assert.ok(
+    cleaned.includes("studio_cwd=c:\\users\\runneradmin\\appdata\\local\\temp\\studio-powershell-abc123"),
+    `unexpected cleaned output: ${cleaned}`,
+  );
+});
 
 test("default arguments apply only to the default shell and remain overridable", async () => {
   const directory = mkdtempSync(join(tmpdir(), "studio-pty-test-"));
@@ -99,20 +138,32 @@ test("static source guard: pty-executor.ts locks useConptyDll: true and forbids 
 
 test("default PowerShell session runs commands in workspace and reports exit", { skip: !IS_WINDOWS }, async () => {
     const directory = mkdtempSync(join(tmpdir(), "studio-powershell-"));
+    const expectedCwdMarkers = expectedWorkspacePaths(directory).map((p) => `studio_cwd=${p}`);
     const executor = new NodePtyExecutor({ defaultArgs: ["-NoProfile"] });
     let session: Awaited<ReturnType<NodePtyExecutor["create"]>> | undefined;
     try {
-      session = await executor.create({ cwd: directory });
+      session = await executor.create({ cwd: directory, cols: 240 });
       let output = "";
       session.onData(chunk => { output += chunk; });
       session.write("Write-Output ('STUDIO_' + 'PS_COMMAND_OK')\r");
       session.write("Write-Output ('STUDIO_' + 'CWD=' + (Get-Location).Path)\r");
       const deadline = Date.now() + 15000;
-      while ((!output.includes("STUDIO_PS_COMMAND_OK") || !output.toLowerCase().includes(`studio_cwd=${directory}`.toLowerCase())) && Date.now() < deadline) {
+      let cleanedLower = "";
+      const hasExpectedCwd = () => expectedCwdMarkers.some((marker) => cleanedLower.includes(marker));
+      while (Date.now() < deadline) {
+        cleanedLower = stripTerminalNoise(output).toLowerCase();
+        if (cleanedLower.includes("studio_ps_command_ok") && hasExpectedCwd()) break;
         await new Promise(resolve => setTimeout(resolve, 50));
       }
-      assert.ok(output.includes("STUDIO_PS_COMMAND_OK"), "PowerShell command output was not received");
-      assert.ok(output.toLowerCase().includes(`studio_cwd=${directory}`.toLowerCase()), "PowerShell did not start in the workspace");
+      cleanedLower = stripTerminalNoise(output).toLowerCase();
+      assert.ok(
+        cleanedLower.includes("studio_ps_command_ok"),
+        `PowerShell command output was not received; output=${cleanedLower.slice(-500)}`,
+      );
+      assert.ok(
+        hasExpectedCwd(),
+        `PowerShell did not start in the workspace (expected one of [${expectedCwdMarkers.join(", ")}]); output=${cleanedLower.slice(-500)}`,
+      );
       const exited = new Promise<{ exitCode: number }>(resolve => session!.onExit(resolve));
       session.write("exit 7\r");
       const info = await Promise.race([exited, new Promise<never>((_, reject) => setTimeout(() => reject(new Error("PowerShell exit timeout")), 15000))]);
@@ -125,46 +176,56 @@ test("default PowerShell session runs commands in workspace and reports exit", {
 
 describe("NodePtyExecutor (Windows ConPTY)", { skip: !IS_WINDOWS || process.env.STUDIO_PTY_FOCUSED === "1" }, () => {
   test("create PowerShell + echo roundtrip + exit event", async () => {
-    const executor = new NodePtyExecutor();
-    const session = await executor.create();
-    let out = "";
-    session.onData((c) => (out += c));
-    session.write("Write-Host PTY_WIN_OK\r\n");
-    await new Promise<void>((resolve, reject) => {
-      const start = Date.now();
-      const check = () => {
-        if (out.includes("PTY_WIN_OK")) resolve();
-        else if (Date.now() > start + 5000) reject(new Error(`timeout: ${out.slice(-200)}`));
-        else setTimeout(check, 20);
-      };
-      check();
-    });
-    const exitPromise = new Promise<void>((resolve) => session.onExit(() => resolve()));
-    session.write("exit\r\n");
-    await exitPromise;
-    assert.ok(session.exitInfo !== undefined);
-    session.dispose();
+    const executor = new NodePtyExecutor({ defaultArgs: ["-NoProfile"] });
+    const session = await executor.create({ cols: 240 });
+    try {
+      let out = "";
+      session.onData((c) => (out += c));
+      session.write("Write-Host ('PTY_' + 'WIN_OK')\r\n");
+      await new Promise<void>((resolve, reject) => {
+        const start = Date.now();
+        const check = () => {
+          if (stripTerminalNoise(out).includes("PTY_WIN_OK")) resolve();
+          else if (Date.now() > start + 15000) reject(new Error(`timeout: ${stripTerminalNoise(out).slice(-300)}`));
+          else setTimeout(check, 25);
+        };
+        check();
+      });
+      const exitPromise = new Promise<void>((resolve) => session.onExit(() => resolve()));
+      session.write("exit\r\n");
+      await Promise.race([
+        exitPromise,
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error("PowerShell exit event timeout")), 15000)),
+      ]);
+      assert.ok(session.exitInfo !== undefined);
+    } finally {
+      await session.dispose();
+    }
   });
 
   test("dispose/replay lifecycle on Windows", async () => {
-    const executor = new NodePtyExecutor();
-    const session = await executor.create();
-    let out = "";
-    session.onData((c) => (out += c));
-    session.write("Write-Host WIN_REPLAY_MARKER\r\n");
-    await new Promise<void>((resolve) => {
-      const start = Date.now();
-      const check = () => {
-        if (out.includes("WIN_REPLAY_MARKER")) resolve();
-        else if (Date.now() > start + 5000) resolve(); // 超时也继续断言
-        else setTimeout(check, 20);
-      };
-      check();
-    });
-    const replay = await executor.replay(session.terminalId);
-    assert.ok(replay && replay.data.includes("WIN_REPLAY_MARKER"));
-    assert.equal(await session.dispose(), true);
-    assert.equal(await executor.replay(session.terminalId), null);
+    const executor = new NodePtyExecutor({ defaultArgs: ["-NoProfile"] });
+    const session = await executor.create({ cols: 240 });
+    try {
+      let out = "";
+      session.onData((c) => (out += c));
+      session.write("Write-Host ('WIN_' + 'REPLAY_MARKER')\r\n");
+      await new Promise<void>((resolve, reject) => {
+        const start = Date.now();
+        const check = () => {
+          if (stripTerminalNoise(out).includes("WIN_REPLAY_MARKER")) resolve();
+          else if (Date.now() > start + 15000) reject(new Error(`timeout: ${stripTerminalNoise(out).slice(-300)}`));
+          else setTimeout(check, 25);
+        };
+        check();
+      });
+      const replay = await executor.replay(session.terminalId);
+      assert.ok(replay && stripTerminalNoise(replay.data).includes("WIN_REPLAY_MARKER"));
+      assert.equal(await session.dispose(), true);
+      assert.equal(await executor.replay(session.terminalId), null);
+    } finally {
+      await session.dispose();
+    }
   });
 
   test("ConPTY 不可用时 create 抛明确错误", async () => {
