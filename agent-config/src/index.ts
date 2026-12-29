@@ -9,8 +9,3 @@ export * from "./ide-config.js";
 export * from "./models-config.js";
 export * from "./ssh-profile.js";
 export * from "./config-changes.js";
-export * from "./shared-model-config.js";
-export * from "./shared-model-migration.js";
-export * from "./shared-model-merge.js";
-export * from "./shared-model-selection.js";
-export * from "./shared-model-mode.js";
