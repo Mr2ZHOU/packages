@@ -14,11 +14,16 @@
  */
 
 export {
+  SECRET_SCOPES,
   type SecretScope,
   type SecretRef,
   type SecretRecord,
   type TokenRefreshResult,
   type SecretStore,
+  type SecretStoreChangeEvent,
+  type SecretStoreChangeListener,
+  observeSecretStore,
+  redactCredentialPatterns,
   redactSecrets,
 } from "./contracts.js";
 

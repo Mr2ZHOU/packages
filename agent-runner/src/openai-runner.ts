@@ -73,45 +73,93 @@ function stableSerializeValue(value: unknown, depth = 0): string {
   return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${stableSerializeValue(v, depth + 1)}`).join(",")}}`;
 }
 
-function describeReadOnlyToolCall(name: string, input: Record<string, unknown>): string {
+export function describeReadOnlyToolCall(name: string, input: Record<string, unknown>): string {
+  const args: Record<string, unknown> = input && typeof input === "object" && !Array.isArray(input) ? input : {};
   const str = (v: unknown) => (typeof v === "string" ? v.trim() : "");
+  const compactSegment = (value: string, maxLen = 80) => {
+    const single = value.replace(/\s+/g, " ").trim();
+    return single.length > maxLen ? `${single.slice(0, maxLen - 1)}…` : single;
+  };
   switch (name) {
     case "read_workspace_file":
     case "read_open_file":
     case "file_read":
-      return str(input.path) || str(input.filePath) || "(file)";
+      return str(args.path) || str(args.filePath) || "(file)";
     case "list_workspace_directory":
     case "list_files":
-      return str(input.path) || str(input.dirPath) || ".";
+      return str(args.path) || str(args.dirPath) || ".";
     case "search_workspace_text":
     case "grep_search": {
-      const q = str(input.query) || str(input.pattern);
-      const p = str(input.path);
+      const q = str(args.query) || str(args.pattern);
+      const p = str(args.path);
       return p ? `${q} (${p})` : (q || "(search)");
     }
     case "inspect_workspace_git": {
-      const parts = [str(input.action), str(input.path), str(input.ref) || str(input.commitId)].filter(Boolean);
+      const parts = [str(args.action), str(args.path), str(args.ref) || str(args.commitId)].filter(Boolean);
       return parts.join(" ") || "git";
+    }
+    case "query_workspace_code_graph": {
+      const rawAction = str(args.action);
+      const query = str(args.query);
+      const target = str(args.target) || str(args.uid);
+      const file = str(args.file);
+      const branch = str(args.branch);
+      const fileSuffix = file ? `(${compactSegment(file, 48)})` : "";
+      const branchSuffix = branch ? `@${compactSegment(branch, 32)}` : "";
+      const action = rawAction || (query ? "query" : "");
+
+      if (action === "query") {
+        return ["query", query ? compactSegment(query) : "(query)", branchSuffix].filter(Boolean).join(" ");
+      }
+      if (action === "context") {
+        return ["context", target ? compactSegment(target) : "(symbol)", fileSuffix, branchSuffix].filter(Boolean).join(" ");
+      }
+      if (action === "impact") {
+        const direction = str(args.direction);
+        const depth = typeof args.maxDepth === "number" && Number.isFinite(args.maxDepth)
+          ? `d=${args.maxDepth}`
+          : "";
+        return [
+          "impact",
+          direction,
+          target ? compactSegment(target) : "(symbol)",
+          depth,
+          fileSuffix,
+          branchSuffix,
+        ].filter(Boolean).join(" ");
+      }
+      if (action === "detect_changes") {
+        const scope = str(args.scope) || "all";
+        const baseRef = str(args.baseRef);
+        return [
+          "detect_changes",
+          scope,
+          baseRef ? `vs ${compactSegment(baseRef, 48)}` : "",
+          branchSuffix,
+        ].filter(Boolean).join(" ");
+      }
+      const fallback = [rawAction, query || target, fileSuffix, branchSuffix].filter(Boolean).join(" ");
+      return fallback ? compactSegment(fallback, 100) : "code_graph";
     }
     case "list_task_inputs":
       return "all";
     case "read_task_input": {
-      const line = typeof input.startLine === "number" ? `L${input.startLine}` : "";
-      return [str(input.inputId), str(input.entry), line].filter(Boolean).join(":") || "input";
+      const line = typeof args.startLine === "number" ? `L${args.startLine}` : "";
+      return [str(args.inputId), str(args.entry), line].filter(Boolean).join(":") || "input";
     }
     case "search_task_inputs": {
-      const q = str(input.pattern) || str(input.groupByRegex);
-      const g = str(input.entryGlob);
+      const q = str(args.pattern) || str(args.groupByRegex);
+      const g = str(args.entryGlob);
       return [q, g].filter(Boolean).join(" ") || "query";
     }
     case "search_git_history":
-      return str(input.query) || "(history)";
+      return str(args.query) || "(history)";
     case "search_git_branch":
-      return [str(input.branch), str(input.query)].filter(Boolean).join(":") || "(branch)";
+      return [str(args.branch), str(args.query)].filter(Boolean).join(":") || "(branch)";
     case "inspect_workspace_environment":
       return "env";
     default: {
-      const compact = stableSerializeValue(input);
+      const compact = stableSerializeValue(args);
       return compact === "{}" ? name : compact.slice(0, 120);
     }
   }

@@ -9,7 +9,7 @@
     ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" },
     "./*": { "types": "./dist/*.d.ts", "import": "./dist/*.js" }
   },
-  "files": ["dist", "src"],
+  "files": ["dist"],
   "scripts": { "build": "tsc -b", "test": "npm run build && node dist/index.smoke.js && node dist/registry.test.js && node dist/connectors.test.js && node dist/adapter.test.js", "clean": "rm -rf dist .tsbuildinfo" },
   "devDependencies": { "typescript": "^5.8.0" }
 }

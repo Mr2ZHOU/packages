@@ -33,10 +33,20 @@ export interface ProbeIssue {
   message: string;
 }
 
+export interface ProbeOptions {
+  /**
+   * Route B（V8 `.jsc` 字节码强保护）选项：设为 `true` 时固定 `needsRuntime = true`，
+   * 强制使用随包分发的固定版本便携 Node 运行时（避免宿主机未知版本 Node V8 ABI 不匹配），
+   * 同时仍保留 `arch === "x64"` 与 `glibc >= 2.28` 硬门槛。
+   * 默认 `false`（向后兼容：宿主机 `node >= 22.13.0` 时免传运行时）。
+   */
+  forceBundledRuntime?: boolean;
+}
+
 export interface ProbeOutcome {
   result: ProbeResult;
   issues: ProbeIssue[];
-  /** 是否需要上传便携运行时（node 缺失或过旧） */
+  /** 是否需要上传便携运行时（node 缺失/过旧，或启用 forceBundledRuntime） */
   needsRuntime: boolean;
 }
 
@@ -52,7 +62,12 @@ export function versionAtLeast(actual: string, min: string): boolean {
 }
 
 /** 解析探测命令输出（注入式：宿主经 ssh exec 提供三段输出） */
-export function parseProbeOutput(nodeOut: string, archOut: string, lddOut: string): ProbeOutcome {
+export function parseProbeOutput(
+  nodeOut: string,
+  archOut: string,
+  lddOut: string,
+  options: ProbeOptions = {},
+): ProbeOutcome {
   const nodeMatch = nodeOut.trim().match(/^v(\d+\.\d+\.\d+)/);
   const nodeVersion = nodeMatch ? nodeMatch[1]! : null;
   const nodeOk = nodeVersion !== null && versionAtLeast(nodeVersion, NODE_SQLITE_MIN);
@@ -72,9 +87,11 @@ export function parseProbeOutput(nodeOut: string, archOut: string, lddOut: strin
     });
   }
 
+  const forceBundledRuntime = options.forceBundledRuntime === true;
+
   return {
     result: { nodeVersion, nodeOk, arch, glibcVersion, glibcOk },
     issues,
-    needsRuntime: !nodeOk,
+    needsRuntime: forceBundledRuntime ? true : !nodeOk,
   };
 }

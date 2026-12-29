@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { OpenAiRunner } from "../openai-runner.js";
+import { OpenAiRunner, describeReadOnlyToolCall } from "../openai-runner.js";
 import type { RunOptions, RunnerTool } from "@zero/agent-types";
 
 const noopCallbacks = {
@@ -425,4 +425,240 @@ test("summary step recovers gracefully from finish_reason=length with substantia
   assert.equal(summaryAttempt, 2, "expected exactly 1 retry after silent EOF");
   assert.equal(res.finishReason, "completed");
   assert.equal(res.finalText, "恢复成功并完成回复。");
+});
+
+test("describeReadOnlyToolCall formats query_workspace_code_graph legacy and multi-action calls concisely", () => {
+  assert.equal(
+    describeReadOnlyToolCall("query_workspace_code_graph", { query: "auth flow" }),
+    "query auth flow",
+  );
+  assert.equal(
+    describeReadOnlyToolCall("query_workspace_code_graph", { action: "query", query: "--index-only", branch: "main" }),
+    "query --index-only @main",
+  );
+  assert.equal(
+    describeReadOnlyToolCall("query_workspace_code_graph", {
+      action: "context",
+      target: "RemoteWorkbench",
+      file: "src/remote-workbench.ts",
+    }),
+    "context RemoteWorkbench (src/remote-workbench.ts)",
+  );
+  assert.equal(
+    describeReadOnlyToolCall("query_workspace_code_graph", {
+      action: "context",
+      uid: "sym:RemoteWorkbench#open",
+      branch: "dev",
+    }),
+    "context sym:RemoteWorkbench#open @dev",
+  );
+  assert.equal(
+    describeReadOnlyToolCall("query_workspace_code_graph", {
+      action: "impact",
+      target: "RemoteWorkbench",
+      direction: "upstream",
+      maxDepth: 2,
+      file: "src/remote-workbench.ts",
+    }),
+    "impact upstream RemoteWorkbench d=2 (src/remote-workbench.ts)",
+  );
+  assert.equal(
+    describeReadOnlyToolCall("query_workspace_code_graph", {
+      action: "impact",
+      uid: "sym:42",
+      direction: "downstream",
+    }),
+    "impact downstream sym:42",
+  );
+  assert.equal(
+    describeReadOnlyToolCall("query_workspace_code_graph", { action: "detect_changes" }),
+    "detect_changes all",
+  );
+  assert.equal(
+    describeReadOnlyToolCall("query_workspace_code_graph", {
+      action: "detect_changes",
+      scope: "compare",
+      baseRef: "origin/main",
+      branch: "feat/graph",
+    }),
+    "detect_changes compare vs origin/main @feat/graph",
+  );
+  assert.equal(
+    describeReadOnlyToolCall("query_workspace_code_graph", {}),
+    "code_graph",
+  );
+  // Missing fields per action & extra/malformed/null inputs must never crash
+  assert.equal(describeReadOnlyToolCall("query_workspace_code_graph", { action: "query" }), "query (query)");
+  assert.equal(describeReadOnlyToolCall("query_workspace_code_graph", { action: "context" }), "context (symbol)");
+  assert.equal(describeReadOnlyToolCall("query_workspace_code_graph", { action: "impact" }), "impact (symbol)");
+  assert.equal(
+    describeReadOnlyToolCall("query_workspace_code_graph", { action: "impact", direction: "upstream" }),
+    "impact upstream (symbol)",
+  );
+  assert.equal(
+    describeReadOnlyToolCall("query_workspace_code_graph", { action: "detect_changes", scope: "compare" }),
+    "detect_changes compare",
+  );
+  assert.equal(
+    describeReadOnlyToolCall("query_workspace_code_graph", {
+      action: "impact",
+      target: "Foo",
+      direction: "upstream",
+      maxDepth: Number.NaN,
+      kind: "Class",
+      includeTests: true,
+      limit: 25,
+      maxTokens: 2000,
+      extra: { nested: [1, 2] },
+    }),
+    "impact upstream Foo",
+  );
+  assert.equal(
+    describeReadOnlyToolCall("query_workspace_code_graph", {
+      action: 123,
+      query: null,
+      target: ["bad"],
+      file: 42,
+      branch: false,
+      scope: {},
+    }),
+    "code_graph",
+  );
+  assert.equal(
+    describeReadOnlyToolCall("query_workspace_code_graph", { action: "custom_op", target: "Bar" }),
+    "custom_op Bar",
+  );
+  assert.equal(
+    describeReadOnlyToolCall("query_workspace_code_graph", null as unknown as Record<string, unknown>),
+    "code_graph",
+  );
+  assert.equal(
+    describeReadOnlyToolCall("query_workspace_code_graph", undefined as unknown as Record<string, unknown>),
+    "code_graph",
+  );
+  const longQuery = "x".repeat(120);
+  const truncated = describeReadOnlyToolCall("query_workspace_code_graph", { query: longQuery });
+  assert.ok(truncated.startsWith("query "));
+  assert.ok(truncated.endsWith("…"));
+  assert.ok(truncated.length <= 90);
+});
+
+test("query_workspace_code_graph deduplicates identical calls and records distinct multi-action labels in Read Evidence Ledger", async () => {
+  const runner = new OpenAiRunner("http://fake/v1", "test-model", undefined, "secret", 5000, {
+    providerId: "p",
+    supportsVision: false,
+    contextWindowTokens: 32_000,
+    providerManagedOutput: true,
+  });
+  const requests: Array<{ messages: Array<{ role: string; content: unknown; tool_calls?: unknown[] }>; tools?: unknown[] }> = [];
+  let graphExecutions = 0;
+  let mainCalls = 0;
+  const tools: RunnerTool[] = [
+    {
+      name: "query_workspace_code_graph",
+      description: "code graph",
+      inputSchema: {
+        type: "object",
+        properties: {
+          action: { type: "string" },
+          query: { type: "string" },
+          target: { type: "string" },
+          direction: { type: "string" },
+          maxDepth: { type: "number" },
+          scope: { type: "string" },
+          baseRef: { type: "string" },
+        },
+        required: [],
+      },
+      execute: async (input) => {
+        graphExecutions++;
+        const action = String(input.action ?? "query");
+        // Keep the final context call small so it remains verbatim in tail while query/impact/detect_changes compact into the ledger
+        const payload = action === "context" ? "small context result" : "g".repeat(7_500);
+        return { success: true, data: { action, output: payload } };
+      },
+    },
+  ];
+
+  (runner as unknown as { client: unknown }).client = {
+    baseURL: "http://fake/v1",
+    chat: {
+      completions: {
+        async create(req: (typeof requests)[number]) {
+          requests.push(req);
+          const isSummary = typeof req.messages[0]?.content === "string" && req.messages[0].content.includes("请将提供的历史对话压缩");
+          if (isSummary) {
+            return makeStream([{ delta: { content: "摘要：已完成图谱查询、影响面与变更范围分析。" }, finish_reason: "stop" }]);
+          }
+          mainCalls++;
+          if (mainCalls === 1) {
+            return makeStream([{
+              delta: {
+                tool_calls: [{ index: 0, id: "cg-1", function: { name: "query_workspace_code_graph", arguments: JSON.stringify({ query: "auth flow" }) } }],
+              },
+              finish_reason: "tool_calls",
+            }]);
+          }
+          if (mainCalls === 2) {
+            // Identical query in same active window -> should be deduplicated!
+            return makeStream([{
+              delta: {
+                tool_calls: [{ index: 0, id: "cg-1-dup", function: { name: "query_workspace_code_graph", arguments: JSON.stringify({ query: "auth flow" }) } }],
+              },
+              finish_reason: "tool_calls",
+            }]);
+          }
+          if (mainCalls === 3) {
+            return makeStream([{
+              delta: {
+                tool_calls: [{ index: 0, id: "cg-2", function: { name: "query_workspace_code_graph", arguments: JSON.stringify({ action: "impact", target: "RemoteWorkbench", direction: "upstream", maxDepth: 2 }) } }],
+              },
+              finish_reason: "tool_calls",
+            }]);
+          }
+          if (mainCalls === 4) {
+            return makeStream([{
+              delta: {
+                tool_calls: [{ index: 0, id: "cg-3", function: { name: "query_workspace_code_graph", arguments: JSON.stringify({ action: "detect_changes", scope: "compare", baseRef: "origin/main" }) } }],
+              },
+              finish_reason: "tool_calls",
+            }]);
+          }
+          if (mainCalls === 5) {
+            return makeStream([{
+              delta: {
+                tool_calls: [{ index: 0, id: "cg-4", function: { name: "query_workspace_code_graph", arguments: JSON.stringify({ action: "context", target: "RemoteWorkbench", file: "src/remote-workbench.ts" }) } }],
+              },
+              finish_reason: "tool_calls",
+            }]);
+          }
+          return makeStream([{ delta: { content: "多动作代码图谱分析完成。" }, finish_reason: "stop" }]);
+        },
+      },
+    },
+  };
+
+  const res = await runner.run({
+    system: "Analyze code graph.",
+    messages: [{ role: "user", content: "分析 RemoteWorkbench 影响面与变更范围" }],
+    tools,
+    callbacks: noopCallbacks,
+    maxRounds: 10,
+    maxContextTokens: 32_000,
+    askUser: makeConfirmBridge(),
+    contextControl: { threshold: 0.8, commit: async () => {} },
+  });
+
+  assert.equal(res.finishReason, "completed");
+  assert.equal(graphExecutions, 4, "duplicate query_workspace_code_graph call must be deduplicated while 4 distinct actions execute");
+  const postCompactReq = requests.at(-1)!;
+  const summaryUserMsg = String(postCompactReq.messages[1]?.content ?? "");
+  assert.match(summaryUserMsg, /query_workspace_code_graph/);
+  assert.match(summaryUserMsg, /query auth flow/);
+  assert.match(summaryUserMsg, /impact upstream RemoteWorkbench d=2/);
+  assert.match(summaryUserMsg, /detect_changes compare vs origin\/main/);
+  assert.ok(
+    postCompactReq.messages.some(m => m.role === "tool" && String(m.content).includes("small context result")),
+    "expected latest context call to remain verbatim in tail",
+  );
 });

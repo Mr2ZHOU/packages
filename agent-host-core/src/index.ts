@@ -6,3 +6,6 @@ export * from "./approval-bridge.js";
 export * from "./platform-context.js";
 export * from "./multi-window.js";
 export * from "./detach-cwd.js";
+export * from "./diagnostics-logger.js";
+export * from "./debug-escalation.js";
+export * from "./diagnostic-bundle.js";

@@ -10,10 +10,10 @@
     "./host": { "types": "./dist/remote-host.d.ts", "import": "./dist/remote-host.js" },
     "./deployer": { "types": "./dist/deployer.d.ts", "import": "./dist/deployer.js" }
   },
-  "files": ["dist", "src"],
+  "files": ["dist"],
   "scripts": {
     "build": "tsc -b",
-    "test": "npm run build && node dist/index.smoke.js",
+    "test": "npm run build && node dist/index.smoke.js && node --test dist/*.test.js",
     "clean": "rm -rf dist .tsbuildinfo"
   },
   "dependencies": {

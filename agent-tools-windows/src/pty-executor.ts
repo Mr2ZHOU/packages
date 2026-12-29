@@ -235,8 +235,10 @@ export class NodePtyExecutor implements PtyExecutor {
       env: { ...process.env, ...(opts.env ?? {}) } as Record<string, string>,
       // ConPTY 专属：使用 conpty 而非 winpty 遗留后端
       useConpty: true,
-      // The bundled ConPTY backend closes its session directly and avoids the
-      // console-enumeration helper racing the shell during shutdown.
+      // DO NOT revert to false:
+      // 1. The bundled ConPTY DLL closes its session directly without racing console-enumeration on shutdown.
+      // 2. When Electron Fuse `runAsNode: false` is enabled, `node-pty/lib/windowsPtyAgent.js:184`
+      //    falls back to `child_process.fork` if `useConptyDll !== true`, which breaks Windows terminals.
       useConptyDll: true,
     });
     const session = new ConPtySession(`pty-${++this.seq}-${Date.now().toString(36)}`, native, opts, this.sessions, this.killTree);

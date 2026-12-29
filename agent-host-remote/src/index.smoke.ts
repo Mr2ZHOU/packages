@@ -177,7 +177,7 @@ async function main(): Promise<void> {
         if (cmd.includes("tr '\\0' ' ' < /proc/4242/cmdline")) return "node bundle/agent.cjs";
         if (cmd.includes("test -e ~/.agent-proxy/runtimes/current/node/bin/node")) return "ok";
         if (cmd.includes("ls -1t ~/.agent-proxy/runtimes")) return "v-new\nv-old\nv-older";
-        if (cmd.includes("cat proxy.log")) return "PROXY_READY address=127.0.0.1:41235 token=tok-x pid=4243";
+        if (cmd.includes("proxy.log")) return "PROXY_READY address=127.0.0.1:41235 token=tok-x pid=4243";
         if (cmd.startsWith("cat > ~/.agent-proxy/manifest.json")) {
           const lines = cmd.split("\n");
           manifest = lines.length >= 3 ? lines[1]!.trim() : "{}"; // heredoc 第 2 行即 JSON

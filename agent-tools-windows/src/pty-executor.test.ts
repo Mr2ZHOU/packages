@@ -4,10 +4,11 @@
 import { test, describe } from "node:test";
 import { strict as assert } from "node:assert";
 import { NodePtyExecutor } from "./pty-executor.js";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
 
 const IS_WINDOWS = process.platform === "win32";
 
@@ -53,6 +54,47 @@ test("ConPtySession.kill is bounded and invokes killTree fallback when onExit ne
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
+});
+
+test("NodePtyExecutor always enforces useConpty: true and useConptyDll: true (Electron Fuse runAsNode: false guard)", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "studio-pty-conpty-dll-guard-"));
+  const modulePath = join(directory, "pty.cjs");
+  writeFileSync(
+    modulePath,
+    `exports.calls = []; exports.spawn = (shell, args, opts) => { exports.calls.push({ shell, args, opts }); return { write() {}, resize() {}, kill() {}, onData() {}, onExit() {} }; };`,
+  );
+  try {
+    const executor = new NodePtyExecutor({ modulePath, defaultArgs: ["-NoProfile"] });
+    await executor.create();
+    await executor.create({ shell: "cmd.exe", cols: 120, rows: 40 });
+    // Even if a caller attempts to smuggle `useConptyDll: false` or `useConpty: false` via cast options,
+    // NodePtyExecutor MUST never allow regressing off ConPTY DLL (which would invoke child_process.fork).
+    await executor.create({
+      shell: "powershell.exe",
+      useConptyDll: false,
+      useConpty: false,
+    } as unknown as Parameters<NodePtyExecutor["create"]>[0]);
+
+    const fake = createRequire(typeof __filename === "string" ? __filename : import.meta.url)(modulePath) as {
+      calls: Array<{ shell: string; args: string[]; opts: Record<string, unknown> }>;
+    };
+    assert.equal(fake.calls.length, 3);
+    for (const call of fake.calls) {
+      assert.equal(call.opts.useConpty, true, `spawn(${call.shell}) must set useConpty: true`);
+      assert.equal(call.opts.useConptyDll, true, `spawn(${call.shell}) must set useConptyDll: true`);
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("static source guard: pty-executor.ts locks useConptyDll: true and forbids useConptyDll: false", () => {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const sourcePath = join(here, "..", "src", "pty-executor.ts");
+  const source = readFileSync(sourcePath, "utf8");
+  assert.match(source, /\buseConpty\s*:\s*true\b/, "pty-executor.ts must keep useConpty: true");
+  assert.match(source, /\buseConptyDll\s*:\s*true\b/, "pty-executor.ts must keep useConptyDll: true");
+  assert.doesNotMatch(source, /\buseConptyDll\s*:\s*false\b/, "pty-executor.ts must never regress to useConptyDll: false");
 });
 
 test("default PowerShell session runs commands in workspace and reports exit", { skip: !IS_WINDOWS }, async () => {

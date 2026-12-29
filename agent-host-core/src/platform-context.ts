@@ -21,9 +21,12 @@ import { join, resolve } from "node:path";
 // 子路径导入（勿改包根）：包根 index 导出 import-cli（top-level await），
 // esbuild CJS bundle（agent-entry 打包）会因 barrel tree-shaking 不彻底而崩
 import { FileSecretStore } from "@zero/agent-secrets/file-store";
-import { createRedactor } from "@zero/agent-secrets/redactor";
+import { createRedactor, observeSecretStore, type SecretRedactor } from "@zero/agent-secrets/redactor";
 import { DefaultModelRegistry } from "@zero/agent-models";
-import { DefaultObservabilityStore } from "@zero/agent-observability/store";
+import {
+  DEFAULT_OBSERVABILITY_RETENTION_DAYS,
+  DefaultObservabilityStore,
+} from "@zero/agent-observability/store";
 import { SqliteKnowledgeBase } from "@zero/agent-knowledge";
 import { FileMemoryEngine } from "@zero/agent-memory";
 import { MediaServiceRegistry } from "@zero/agent-media/registry";
@@ -51,6 +54,7 @@ export interface DataRootPaths {
   connectors: string;
   models: string;
   observability: string;
+  logs: string;
 }
 
 /** 从 dataRoot 推导各 store 路径（推导表是 spec 断言面） */
@@ -63,16 +67,21 @@ export function resolveDataRootPaths(dataRoot: string): DataRootPaths {
     connectors: join(root, "connectors"),
     models: join(root, "models", "health.json"),
     observability: join(root, "observability", "events.sqlite"),
+    logs: join(root, "logs"),
   };
 }
 
 /** 平台实例集合（结构类型直排——design Open Question 裁决：字段过多再分组） */
 export interface PlatformContext {
-  /** 凭据权威（keyRef 解析；redact 快照源） */
+  /** 凭据权威（已绑定变更观察：set/delete 自动刷新共享 redactor 快照） */
   readonly secrets: SecretStore;
+  /** 全仓唯一共享双层脱敏器（L1 SecretStore 实时快照 + L2 高置信凭证正则库） */
+  readonly redactor: SecretRedactor;
+  /** 平台异步初始化屏障（确保 redactor 初始密钥快照加载完成，不抛未捕获异常） */
+  readonly ready: Promise<void>;
   /** 模型注册表（选型/健康；provider 注册由宿主/配置面注入） */
   readonly models: ModelRegistry;
-  /** 审计事件存储（emit 时脱敏——redact 来自 secrets 快照） */
+  /** 审计事件存储（emit 时脱敏——redact 来自共享 redactor，默认 30 天保留） */
   readonly observability: ObservabilityStore;
   /** 知识库（摄取/混合检索/引用） */
   readonly knowledge: KnowledgeBase;
@@ -113,6 +122,8 @@ export interface BuildPlatformContextOptions {
   pty?: PtyExecutor;
   /** 显式机器标识（容器等派生源缺失场景透传 FileSecretStore） */
   machineId?: string;
+  /** events.sqlite 保留天数（缺省 30 天；传 null 或 <= 0 禁用自动清理） */
+  observabilityRetentionDays?: number | null;
 }
 
 /**
@@ -124,31 +135,36 @@ export function buildPlatformContext(opts: BuildPlatformContextOptions = {}): Pl
 
   // 1. secrets（凭据权威，先于消费其快照的 obs）。
   //    override 注入（壳内自持适配器，如 safeStorage 包装）优先；缺省 FileSecretStore。
-  const secrets: SecretStore = opts.secretStore ?? new FileSecretStore({
+  const rawSecrets: SecretStore = opts.secretStore ?? new FileSecretStore({
     ...(paths ? { filePath: paths.secrets } : {}),
     ...(opts.machineId !== undefined ? { machineId: opts.machineId } : {}),
   });
 
-  // 2. observability（emit 时脱敏 = secrets 快照 redactor）
-  const redactor = createRedactor(secrets);
+  // 2. 全仓共享双层 redactor：构造即异步 reload，并用 observeSecretStore 绑定 set/delete 自动刷新
+  const redactor = createRedactor(rawSecrets);
+  const ready = redactor.reload().catch(() => {
+    // 首次加载尽力完成（如加密文件暂不可读或无派生源时不抛未捕获异常；L2 正则脱敏即时可用）
+  });
+  const secrets = observeSecretStore(rawSecrets, async () => {
+    await redactor.reload();
+  });
+
+  // 3. observability（emit/export 自动等待初始快照屏障 + 实时双层 redactor + 默认 30 天保留）
   const observability = new DefaultObservabilityStore({
     ...(paths ? { dbPath: paths.observability } : {}),
     redact: (text) => redactor.redact(text),
+    beforeRedact: () => ready,
+    retentionDays: opts.observabilityRetentionDays === undefined
+      ? DEFAULT_OBSERVABILITY_RETENTION_DAYS
+      : opts.observabilityRetentionDays,
   });
-  // secrets 变更 → redactor 快照重建（既有接线约定）
-  const secretsWithChange = secrets as unknown as { onChange?: () => void };
-  if (typeof secretsWithChange.onChange === "function") {
-    // FileSecretStore 构造后才暴露 onChange 注入位——经 options 传入更稳，
-    // 这里兜底：构造时未传则跳过（redactor.reload 由宿主在 set 场景调用）。
-    void secretsWithChange;
-  }
 
-  // 3. models（健康记录持久化到 dataRoot；缺省不持久化）
+  // 4. models（健康记录持久化到 dataRoot；缺省不持久化）
   const models = new DefaultModelRegistry({
     ...(paths ? { statePath: paths.models } : {}),
   });
 
-  // 4. knowledge / memory / media / connectors
+  // 5. knowledge / memory / media / connectors
   const knowledge = new SqliteKnowledgeBase({
     ...(paths ? { dbPath: paths.knowledge } : {}),
   });
@@ -160,7 +176,7 @@ export function buildPlatformContext(opts: BuildPlatformContextOptions = {}): Pl
     ...(paths ? { statePath: paths.connectors } : {}),
   });
 
-  // 5. 能力实例（pty 惰性加载 node-pty；processes 按运行平台选择）
+  // 6. 能力实例（pty 惰性加载 node-pty；processes 按运行平台选择）
   const pty = opts.pty ?? (
     process.platform === "win32"
       ? new WindowsPtyExecutor(opts.ptyModulePath ? { modulePath: opts.ptyModulePath } : {})
@@ -175,6 +191,8 @@ export function buildPlatformContext(opts: BuildPlatformContextOptions = {}): Pl
 
   return {
     secrets,
+    redactor,
+    ready,
     models,
     observability,
     knowledge,

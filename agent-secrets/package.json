@@ -17,11 +17,14 @@
     "./redactor": {
       "types": "./dist/redactor.d.ts",
       "import": "./dist/redactor.js"
+    },
+    "./contracts": {
+      "types": "./dist/contracts.d.ts",
+      "import": "./dist/contracts.js"
     }
   },
   "files": [
-    "dist",
-    "src"
+    "dist"
   ],
   "scripts": {
     "build": "tsc -b",

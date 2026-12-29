@@ -21,11 +21,14 @@
     "./store": {
       "types": "./dist/default-store.d.ts",
       "import": "./dist/default-store.js"
+    },
+    "./sqlite-health": {
+      "types": "./dist/sqlite-health.d.ts",
+      "import": "./dist/sqlite-health.js"
     }
   },
   "files": [
-    "dist",
-    "src"
+    "dist"
   ],
   "scripts": {
     "build": "tsc -b",

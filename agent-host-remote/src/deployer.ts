@@ -9,7 +9,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { parseProbeOutput, type ProbeOutcome } from "./probe.js";
+import { parseProbeOutput, type ProbeOptions, type ProbeOutcome } from "./probe.js";
 
 /** SSH 执行面（宿主用 ssh2 实现；测试注入桩） */
 export interface SshExec {
@@ -19,11 +19,39 @@ export interface SshExec {
   putFile(localPath: string, remotePath: string): Promise<void>;
 }
 
+/** Route B 多文件 bundle 描述项（如薄 `agent.cjs` + `remote-agent.jsc`） */
+export interface BundleFileSpec {
+  /** 本地文件路径 */
+  localPath: string;
+  /** 远端 `bundle/` 下的安全相对路径（例如 `"agent.cjs"`、`"remote-agent.jsc"`） */
+  remoteName: string;
+}
+
 export interface DeployOptions {
   beforeStart?: () => void;
   checkpoint?: () => void;
-  /** 本地 bundle 路径（esbuild 产物单文件 cjs） */
-  bundlePath: string;
+  /**
+   * 本地单文件 bundle 路径（P0 Route A / 旧版默认：`bundle/agent.cjs`）。
+   * 若提供 `bundleArchivePath` 或 `bundleFiles`（Route B）则可省略；
+   * 优先级：`bundleArchivePath` > `bundleFiles` > `bundlePath`。
+   */
+  bundlePath?: string;
+  /**
+   * Route B 多文件 bundle（例如 `agent.cjs` + `remote-agent.jsc`）。
+   * 必须包含 `remoteName === "agent.cjs"`；全部文件均经 `.new` 临时文件上传、
+   * 逐一校验 SHA-256 后原子 `mv -f` 替换（`agent.cjs` 最后翻转）。
+   */
+  bundleFiles?: ReadonlyArray<BundleFileSpec>;
+  /**
+   * Route B 打包后的 bundle 归档路径（例如 `agent-bundle-linux-x64.tar.gz`，内含 `agent.cjs` + `remote-agent.jsc`）。
+   * 上传至临时归档、校验 SHA-256、在 `umask 077` 下解压至 staging 并核验含 `agent.cjs` 后原子替换 `bundle/`。
+   */
+  bundleArchivePath?: string;
+  /**
+   * Route B 探测选项：设为 `true` 时固定 `needsRuntime = true`，强制使用固定版本便携 Node 运行时，
+   * 绝不复用版本未知的宿主机 Node；默认 `false`（向后兼容）。
+   */
+  forceBundledRuntime?: boolean;
   /** 本地便携运行时 tarball 路径（needsRuntime 时必填） */
   runtimeTarballPath?: string;
   /** 本地 node-pty-only 小包路径（needsRuntime=false 时必填，terminal domain 不降级） */
@@ -48,6 +76,25 @@ export interface DeployResult {
   actions: { runtimeUploaded: boolean; runtimeFlipped: boolean; oldProcessKilled: boolean; prunedVersions: string[] };
 }
 
+interface UploadedBundleSummary {
+  mode: "single" | "multi" | "archive";
+  bundleSha: string;
+  bundleFiles?: Record<string, string>;
+}
+
+const SAFE_BUNDLE_RELATIVE_PATH_RE = /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/;
+
+function validateBundleRemoteName(remoteName: string): string {
+  if (typeof remoteName !== "string" || !SAFE_BUNDLE_RELATIVE_PATH_RE.test(remoteName)) {
+    throw new Error(`invalid remote bundle file name: ${String(remoteName)}`);
+  }
+  const segments = remoteName.split("/");
+  if (segments.some((seg) => seg === "." || seg === "..")) {
+    throw new Error(`unsafe remote bundle file path: ${remoteName}`);
+  }
+  return remoteName;
+}
+
 /** PROXY_READY 机器可解析行（proxy-agent 现状协议） */
 export function parseProxyReady(stdout: string): { address: string; token: string; pid: number } | null {
   const m = stdout.match(/PROXY_READY address=([\d.]+:\d+) token=(\S+) pid=(\d+)/);
@@ -63,14 +110,14 @@ export function sha256(content: Buffer): string {
 export class RemoteDeployer {
   constructor(private readonly ssh: SshExec) {}
 
-  /** ① 探测 */
-  async probe(): Promise<ProbeOutcome> {
+  /** ① 探测（支持可选 `forceBundledRuntime: true` 以配合 Route B 固定 Node 字节码） */
+  async probe(options?: ProbeOptions): Promise<ProbeOutcome> {
     const [nodeOut, archOut, lddOut] = await Promise.all([
       this.ssh.exec("node -v 2>/dev/null || echo none"),
       this.ssh.exec("uname -m"),
       this.ssh.exec("ldd --version 2>/dev/null | head -1 || echo unknown"),
     ]);
-    return parseProbeOutput(nodeOut, archOut, lddOut);
+    return parseProbeOutput(nodeOut, archOut, lddOut, options);
   }
 
   /**
@@ -104,32 +151,145 @@ export class RemoteDeployer {
     await this.ssh.exec(`rm -rf ${remoteDir}`);
   }
 
+  /**
+   * 原子上传并校验 bundle（兼容 Route A 单文件 `bundlePath`、Route B 多文件 `bundleFiles`、
+   * 以及 Route B 归档 `bundleArchivePath`）。所有文件均先校验 SHA-256 再原子替换。
+   */
+  private async uploadAndSwapBundle(dir: string, opts: DeployOptions): Promise<UploadedBundleSummary> {
+    const { readFileSync } = await import("node:fs");
+
+    // Mode 1: Route B tarball archive (e.g. agent-bundle-linux-x64.tar.gz containing agent.cjs + remote-agent.jsc)
+    if (opts.bundleArchivePath) {
+      const remoteArchiveNew = `${dir}/bundle.tar.gz.new`;
+      opts.checkpoint?.();
+      await this.ssh.putFile(opts.bundleArchivePath, remoteArchiveNew);
+      opts.checkpoint?.();
+      const localSum = sha256(readFileSync(opts.bundleArchivePath));
+      const remoteSum = (await this.ssh.exec(`sha256sum ${remoteArchiveNew} | cut -d' ' -f1`)).trim().split(/\s+/)[0]!;
+      if (localSum !== remoteSum) {
+        await this.ssh.exec(`rm -f ${remoteArchiveNew}`).catch(() => {});
+        throw new Error(`bundle archive checksum mismatch: local=${localSum} remote=${remoteSum}`);
+      }
+      opts.checkpoint?.();
+      await this.ssh.exec(
+        `umask 077 && rm -rf ${dir}/bundle.staging && mkdir -p ${dir}/bundle.staging && chmod 700 ${dir}/bundle.staging && tar xzf ${remoteArchiveNew} -C ${dir}/bundle.staging && rm -f ${remoteArchiveNew}`,
+      );
+      const entryStatus = (
+        await this.ssh.exec(
+          `umask 077 && if [ ! -f ${dir}/bundle.staging/agent.cjs ] && [ -f ${dir}/bundle.staging/bundle/agent.cjs ]; then mv ${dir}/bundle.staging/bundle/* ${dir}/bundle.staging/ && rmdir ${dir}/bundle.staging/bundle; fi && test -f ${dir}/bundle.staging/agent.cjs && echo ok || echo missing`,
+        )
+      ).trim();
+      if (entryStatus === "missing") {
+        await this.ssh.exec(`rm -rf ${dir}/bundle.staging`).catch(() => {});
+        throw new Error("bundle archive is missing required entry file agent.cjs");
+      }
+      await this.ssh.exec(
+        `umask 077 && chmod 700 ${dir}/bundle.staging && rm -rf ${dir}/bundle.old && (test ! -e ${dir}/bundle || mv -f ${dir}/bundle ${dir}/bundle.old) && mv -T ${dir}/bundle.staging ${dir}/bundle && rm -rf ${dir}/bundle.old`,
+      );
+      return { mode: "archive", bundleSha: localSum };
+    }
+
+    // Mode 2: Route B multi-file bundle (e.g. thin agent.cjs + remote-agent.jsc)
+    if (opts.bundleFiles && opts.bundleFiles.length > 0) {
+      const seen = new Set<string>();
+      const normalized: Array<{ localPath: string; remoteName: string }> = [];
+      for (const spec of opts.bundleFiles) {
+        const remoteName = validateBundleRemoteName(spec.remoteName);
+        if (seen.has(remoteName)) {
+          throw new Error(`duplicate remote bundle file: ${remoteName}`);
+        }
+        seen.add(remoteName);
+        normalized.push({ localPath: spec.localPath, remoteName });
+      }
+      if (!seen.has("agent.cjs")) {
+        throw new Error('bundleFiles must include entry file "agent.cjs"');
+      }
+
+      const uploadedTemps: string[] = [];
+      const digests: Record<string, string> = {};
+      try {
+        for (const item of normalized) {
+          const parentIdx = item.remoteName.lastIndexOf("/");
+          if (parentIdx > 0) {
+            const parentRel = item.remoteName.slice(0, parentIdx);
+            await this.ssh.exec(`umask 077 && mkdir -p ${dir}/bundle/${parentRel} && chmod 700 ${dir}/bundle/${parentRel}`);
+          }
+          const remoteTemp = `${dir}/bundle/${item.remoteName}.new`;
+          opts.checkpoint?.();
+          await this.ssh.putFile(item.localPath, remoteTemp);
+          uploadedTemps.push(remoteTemp);
+          opts.checkpoint?.();
+          const localSum = sha256(readFileSync(item.localPath));
+          const remoteSum = (await this.ssh.exec(`sha256sum ${remoteTemp} | cut -d' ' -f1`)).trim().split(/\s+/)[0]!;
+          if (localSum !== remoteSum) {
+            throw new Error(`bundle checksum mismatch (${item.remoteName}): local=${localSum} remote=${remoteSum}`);
+          }
+          digests[item.remoteName] = localSum;
+        }
+      } catch (err) {
+        if (uploadedTemps.length > 0) {
+          await this.ssh.exec(`rm -f ${uploadedTemps.join(" ")}`).catch(() => {});
+        }
+        throw err;
+      }
+
+      // 全部 SHA-256 校验通过后再原子替换：先替换伴随文件（如 remote-agent.jsc），最后翻转入口 agent.cjs
+      const ordered = [
+        ...normalized.filter((f) => f.remoteName !== "agent.cjs"),
+        ...normalized.filter((f) => f.remoteName === "agent.cjs"),
+      ];
+      for (const item of ordered) {
+        await this.ssh.exec(`mv -f ${dir}/bundle/${item.remoteName}.new ${dir}/bundle/${item.remoteName}`);
+      }
+
+      const compositeSeed = Object.keys(digests)
+        .sort()
+        .map((k) => `${k}:${digests[k]}`)
+        .join("\n");
+      const bundleSha =
+        normalized.length === 1 && normalized[0]!.remoteName === "agent.cjs"
+          ? digests["agent.cjs"]!
+          : sha256(Buffer.from(compositeSeed, "utf8"));
+      return { mode: "multi", bundleSha, bundleFiles: digests };
+    }
+
+    // Mode 3: Legacy / P0 Route A single-file bundlePath -> bundle/agent.cjs
+    if (!opts.bundlePath) {
+      throw new Error("one of bundleArchivePath, bundleFiles, or bundlePath must be provided");
+    }
+    opts.checkpoint?.();
+    await this.ssh.putFile(opts.bundlePath, `${dir}/bundle/agent.cjs.new`);
+    opts.checkpoint?.();
+    const localSum = sha256(readFileSync(opts.bundlePath));
+    const remoteSum = (await this.ssh.exec(`sha256sum ${dir}/bundle/agent.cjs.new | cut -d' ' -f1`)).trim().split(/\s+/)[0]!;
+    if (localSum !== remoteSum) {
+      await this.ssh.exec(`rm -f ${dir}/bundle/agent.cjs.new`).catch(() => {});
+      throw new Error(`bundle checksum mismatch: local=${localSum} remote=${remoteSum}`);
+    }
+    await this.ssh.exec(`mv -f ${dir}/bundle/agent.cjs.new ${dir}/bundle/agent.cjs`);
+    return { mode: "single", bundleSha: localSum };
+  }
+
   /** ② 上传 bundle（+ 需要时便携运行时）并校验 checksum（独立入口，deploy() 内部已含升级语义版） */
   async upload(outcome: ProbeOutcome, opts: DeployOptions): Promise<void> {
     if (!outcome.result.glibcOk) {
       throw new Error(outcome.issues.find((i) => i.field === "glibc")?.message ?? "glibc check failed");
     }
     const dir = opts.remoteDir ?? "~/.agent-proxy";
-    await this.ssh.exec(`mkdir -p ${dir}/bundle`);
-    await this.ssh.putFile(opts.bundlePath, `${dir}/bundle/agent.cjs`);
-    // checksum 校验（本地算 → 远端算 → 比对）
-    const { readFileSync } = await import("node:fs");
-    const localSum = sha256(readFileSync(opts.bundlePath));
-    const remoteSum = (await this.ssh.exec(`sha256sum ${dir}/bundle/agent.cjs | cut -d' ' -f1`)).trim().split(/\s+/)[0]!;
-    if (localSum !== remoteSum) {
-      throw new Error(`bundle checksum mismatch: local=${localSum} remote=${remoteSum}`);
-    }
+    await this.ssh.exec(`umask 077 && mkdir -p ${dir}/bundle && chmod 700 ${dir} ${dir}/bundle`);
+    await this.uploadAndSwapBundle(dir, opts);
     if (outcome.needsRuntime) {
       if (!opts.runtimeTarballPath) {
         throw new Error("remote node missing/old but runtimeTarballPath not provided");
       }
+      const { readFileSync } = await import("node:fs");
       await this.ssh.putFile(opts.runtimeTarballPath, `${dir}/runtime.tar.gz`);
       const runtimeSum = sha256(readFileSync(opts.runtimeTarballPath));
       const remoteRuntimeSum = (await this.ssh.exec(`sha256sum ${dir}/runtime.tar.gz | cut -d' ' -f1`)).trim().split(/\s+/)[0]!;
       if (runtimeSum !== remoteRuntimeSum) {
         throw new Error(`runtime checksum mismatch`);
       }
-      await this.ssh.exec(`cd ${dir} && tar xzf runtime.tar.gz && rm runtime.tar.gz`);
+      await this.ssh.exec(`umask 077 && cd ${dir} && tar xzf runtime.tar.gz && rm runtime.tar.gz`);
     }
   }
 
@@ -140,9 +300,10 @@ export class RemoteDeployer {
     // 直接后台的子进程」（setsid/nohup 均不免）；经中间 sh（后台 + wait 持住）的
     // 孙进程存活。故启动命令用 wrapper 形状：sh -c "node ... & wait" 整体后台。
     // 相对路径：cd dir 后 node/pty 均相对 dir（~ 在双引号内不展开，不能用绝对 ~ 路径）。
+    // 启动命令恒保持 `bundle/agent.cjs`，与 `/proc/<pid>/cmdline`（含 node + agent.cjs）校验 100% 兼容。
     const nodeCmd = outcome.needsRuntime ? "runtimes/current/node/bin/node" : "node";
     const portArg = opts.port !== undefined ? ` --port ${opts.port}` : "";
-    const cmd = `cd ${dir} && sh -c "${nodeCmd} bundle/agent.cjs${portArg} > proxy.log 2>&1 < /dev/null & wait" > /dev/null 2>&1 < /dev/null & sleep 1; cat ${dir}/proxy.log 2>/dev/null || true`;
+    const cmd = `cd ${dir} && umask 077 && sh -c "${nodeCmd} bundle/agent.cjs${portArg} > proxy.log 2>&1 < /dev/null & wait" > /dev/null 2>&1 < /dev/null & sleep 1; cat ${dir}/proxy.log 2>/dev/null || true`;
     // 外层后台作业 stdio 全脱离 channel（> /dev/null 2>&1 < /dev/null）：sh 的
     // wait 持有 channel stdout 写端 → node 常驻 → channel 永不 EOF → exec 永不
     // resolve（真机实证）。保留 10s race 兜底（防御远端 shell 行为差异）。
@@ -166,10 +327,12 @@ export class RemoteDeployer {
     return ready;
   }
 
-  /** 全链路（D10 升级语义）：探测 → 停旧 → 上传（跳传判定）→ 原子翻转 → 启动 → 清理 */
+  /** 全链路（D10 升级语义 + Route B 支持）：探测 → 停旧 → 上传（跳传判定）→ 原子翻转 → 启动 → 清理 */
   async deploy(opts: DeployOptions): Promise<DeployResult> {
     opts.checkpoint?.();
-    const outcome = await this.probe();
+    const outcome = await this.probe(
+      opts.forceBundledRuntime !== undefined ? { forceBundledRuntime: opts.forceBundledRuntime } : undefined,
+    );
     opts.checkpoint?.();
     if (outcome.result.arch !== "x64") {
       // 用户裁决（host-dual-mode 2026-09-07）：arm64 后续覆盖，先明确报暂不支持
@@ -182,8 +345,10 @@ export class RemoteDeployer {
     const dir = opts.remoteDir ?? "~/.agent-proxy";
     const actions = { runtimeUploaded: false, runtimeFlipped: false, oldProcessKilled: false, prunedVersions: [] as string[] };
 
-    // ⑤ 前置：目录骨架（bundle/ runtimes/ state/ node_modules/）
-    await this.ssh.exec(`mkdir -p ${dir}/bundle ${dir}/runtimes ${dir}/state ${dir}/node_modules`);
+    // ⑤ 前置：目录骨架（bundle/ runtimes/ state/ node_modules/），强制 umask 077 + chmod 700 防同机越权读取
+    await this.ssh.exec(
+      `umask 077 && mkdir -p ${dir}/bundle ${dir}/runtimes ${dir}/state ${dir}/node_modules && chmod 700 ${dir} ${dir}/bundle ${dir}/runtimes ${dir}/state ${dir}/node_modules`,
+    );
 
     // ⑥ 确定性停旧：state/session.json pid → 探活 → cmdline 校验 → TERM → KILL 兜底
     const sessionRaw = await this.ssh.exec(`cat ${dir}/state/session.json 2>/dev/null`).catch(() => "");
@@ -223,17 +388,9 @@ export class RemoteDeployer {
       && remoteManifest.runtimeVersion === localRuntimeVersion
       && currentValid;
 
-    // ② 上传 bundle：agent.cjs.new → checksum → mv -f 原子换（断网不留半个 bundle）
-    opts.checkpoint?.();
-    await this.ssh.putFile(opts.bundlePath, `${dir}/bundle/agent.cjs.new`);
-    opts.checkpoint?.();
+    // ② 上传 bundle（单文件 / 多文件 agent.cjs + remote-agent.jsc / tarball 归档）并校验 SHA-256 后原子替换
+    const uploadedBundle = await this.uploadAndSwapBundle(dir, opts);
     const { readFileSync } = await import("node:fs");
-    const localSum = sha256(readFileSync(opts.bundlePath));
-    const remoteSum = (await this.ssh.exec(`sha256sum ${dir}/bundle/agent.cjs.new | cut -d' ' -f1`)).trim().split(/\s+/)[0]!;
-    if (localSum !== remoteSum) {
-      throw new Error(`bundle checksum mismatch: local=${localSum} remote=${remoteSum}`);
-    }
-    await this.ssh.exec(`mv -f ${dir}/bundle/agent.cjs.new ${dir}/bundle/agent.cjs`);
 
     // ⑤⑦ runtime：跳传 or 上传 staging → 解压版本目录 → 原子翻转 current
     if (outcome.needsRuntime) {
@@ -241,7 +398,7 @@ export class RemoteDeployer {
         throw new Error("remote node missing/old but runtimeTarballPath not provided");
       }
       if (runtimeUnchanged) {
-        // ④ 跳传：runtimeVersion 一致且 current 有效，省 30MB
+        // ④ 跳传：runtimeVersion 一致且 current 有效，省 ~47MB
       } else {
         actions.runtimeUploaded = true;
         const version = localRuntimeVersion ?? `v${Date.now()}`;
@@ -255,7 +412,9 @@ export class RemoteDeployer {
           throw new Error(`runtime checksum mismatch`);
         }
         // tarball 根 runtime/ 经 --strip-components=1 解入版本目录（直接含 node/）
-        await this.ssh.exec(`rm -rf ${versionDir} && mkdir -p ${versionDir} && tar xzf ${dir}/runtime.tar.gz -C ${versionDir} --strip-components=1 && rm -f ${dir}/runtime.tar.gz`);
+        await this.ssh.exec(
+          `umask 077 && rm -rf ${versionDir} && mkdir -p ${versionDir} && chmod 700 ${versionDir} && tar xzf ${dir}/runtime.tar.gz -C ${versionDir} --strip-components=1 && rm -f ${dir}/runtime.tar.gz`,
+        );
         // ⑦ 原子翻转：ln -s → mv -T（ln -sfn 有 unlink 窗口不用）
         await this.ssh.exec(`ln -sfn ${versionDir} ${dir}/runtimes/.tmp-current && mv -T ${dir}/runtimes/.tmp-current ${dir}/runtimes/current`);
         actions.runtimeFlipped = true;
@@ -275,13 +434,20 @@ export class RemoteDeployer {
       const ptySum = sha256(readFileSync(opts.ptyOnlyTarballPath));
       const remotePtySum = (await this.ssh.exec(`sha256sum ${dir}/pty.tar.gz | cut -d' ' -f1`)).trim().split(/\s+/)[0]!;
       if (ptySum !== remotePtySum) throw new Error(`node-pty tarball checksum mismatch`);
-      await this.ssh.exec(`tar xzf ${dir}/pty.tar.gz -C ${dir} && rm -f ${dir}/pty.tar.gz`);
+      await this.ssh.exec(`umask 077 && tar xzf ${dir}/pty.tar.gz -C ${dir} && rm -f ${dir}/pty.tar.gz`);
     }
 
-    // manifest 更新（bundleSha/runtimeVersion/deployedAt）
+    // manifest 更新（bundleSha/bundleFiles/runtimeVersion/deployedAt）
+    const manifestPayload = {
+      bundleSha: uploadedBundle.bundleSha,
+      ...(uploadedBundle.bundleFiles ? { bundleFiles: uploadedBundle.bundleFiles } : {}),
+      runtimeVersion: outcome.needsRuntime ? (runtimeUnchanged ? remoteManifest.runtimeVersion : localRuntimeVersion) : undefined,
+      deployedAt: new Date().toISOString(),
+    };
     await this.ssh.exec(`cat > ${dir}/manifest.json <<'EOF'
-${JSON.stringify({ bundleSha: localSum, runtimeVersion: outcome.needsRuntime ? (runtimeUnchanged ? remoteManifest.runtimeVersion : localRuntimeVersion) : undefined, deployedAt: new Date().toISOString() })}
-EOF`);
+${JSON.stringify(manifestPayload)}
+EOF
+chmod 600 ${dir}/manifest.json`);
 
     // ⑧⑨ 启动 + PROXY_READY 解析
     opts.checkpoint?.();

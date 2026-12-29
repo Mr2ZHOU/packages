@@ -15,7 +15,7 @@
       "import": "./src/*"
     }
   },
-  "files": ["dist", "src"],
+  "files": ["dist"],
   "scripts": {
     "build": "tsc -b",
     "test": "npm run build && node dist/index.smoke.js",

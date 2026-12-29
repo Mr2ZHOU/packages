@@ -10,7 +10,7 @@
     "./registry": { "types": "./dist/registry.d.ts", "import": "./dist/registry.js" },
     "./tool-adapter": { "types": "./dist/tool-adapter.d.ts", "import": "./dist/tool-adapter.js" }
   },
-  "files": ["dist", "src"],
+  "files": ["dist"],
   "scripts": { "build": "tsc -b", "test": "npm run build && node dist/index.smoke.js", "clean": "rm -rf dist .tsbuildinfo" },
   "dependencies": { "@zero/agent-mcp": "file:../agent-mcp" },
   "devDependencies": { "typescript": "^5.8.0" }

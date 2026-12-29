@@ -16,12 +16,11 @@
     }
   },
   "files": [
-    "dist",
-    "src"
+    "dist"
   ],
   "scripts": {
     "build": "tsc -b",
-    "test": "npm run build && node dist/index.smoke.js",
+    "test": "npm run build && node dist/index.smoke.js && node --test dist/pty-executor.test.js dist/process-manager.test.js dist/shell.test.js",
     "clean": "rm -rf dist .tsbuildinfo"
   },
   "dependencies": {
