@@ -21,6 +21,21 @@ function stripTerminalNoise(text: string): string {
     .replace(/[\r\n]+/g, "");
 }
 
+/** Race a promise against a bounded timeout and always clear the timer on settle. */
+async function raceWithTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(message)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 /** Collect both original and OS-canonical (long) paths to handle Windows 8.3 short paths (e.g. RUNNER~1). */
 function expectedWorkspacePaths(directory: string): string[] {
   const candidates = new Set<string>();
@@ -90,6 +105,80 @@ test("ConPtySession.kill is bounded and invokes killTree fallback when onExit ne
     assert.equal(info.exitCode, -1);
     assert.equal(info.signal, "SIGKILL");
     assert.ok(elapsed < 2_000, `kill should finish within bounded time, took ${elapsed}ms`);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("ConPtySession releases node-pty conout worker and inSocket on natural exit and forced kill (idempotent)", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "studio-pty-cleanup-test-"));
+  const modulePath = join(directory, "pty.cjs");
+  writeFileSync(
+    modulePath,
+    `
+      exports.instances = [];
+      exports.spawn = () => {
+        let exitCb = null;
+        const state = {
+          inDestroyCalls: 0,
+          outDestroyCalls: 0,
+          workerDisposeCalls: 0,
+          triggerExit(exitCode) { if (exitCb) exitCb({ exitCode }); },
+        };
+        const inSocket = { destroyed: false, destroy() { this.destroyed = true; state.inDestroyCalls++; } };
+        const outSocket = { destroyed: false, destroy() { this.destroyed = true; state.outDestroyCalls++; } };
+        const inst = {
+          pid: 43211,
+          _agent: {
+            _inSocket: inSocket,
+            _outSocket: outSocket,
+            _conoutSocketWorker: { dispose() { state.workerDisposeCalls++; } },
+          },
+          write() {},
+          resize() {},
+          kill() {},
+          onData() {},
+          onExit(cb) { exitCb = cb; },
+        };
+        exports.instances.push(state);
+        return inst;
+      };
+    `,
+  );
+  try {
+    const executor = new NodePtyExecutor({ modulePath, killTree: async () => {} });
+    const fake = createRequire(typeof __filename === "string" ? __filename : import.meta.url)(modulePath) as {
+      instances: Array<{
+        inDestroyCalls: number;
+        outDestroyCalls: number;
+        workerDisposeCalls: number;
+        triggerExit: (code: number) => void;
+      }>;
+    };
+
+    // Case 1: natural exit via shell `exit` without calling kill()
+    const naturalSession = await executor.create();
+    const naturalState = fake.instances[0]!;
+    naturalState.triggerExit(0);
+    assert.equal(naturalState.inDestroyCalls, 1, "inSocket should be destroyed on natural exit");
+    assert.equal(naturalState.outDestroyCalls, 0, "outSocket is already closed by node-pty on normal exit");
+    assert.equal(naturalState.workerDisposeCalls, 1, "conoutSocketWorker.dispose() should run on natural exit");
+    assert.equal(await naturalSession.dispose(), true);
+    assert.equal(naturalState.inDestroyCalls, 1, "inSocket destroy should remain idempotent across dispose()");
+    assert.equal(naturalState.workerDisposeCalls, 1, "conoutSocketWorker.dispose() should only be called once");
+
+    // Case 2: forced kill timeout fallback when onExit never fires
+    const hungSession = await executor.create({ killGraceMs: 30 });
+    const hungState = fake.instances[1]!;
+    const info = await hungSession.kill();
+    assert.equal(info.exitCode, -1);
+    assert.equal(info.signal, "SIGKILL");
+    assert.equal(hungState.inDestroyCalls, 1, "inSocket should be destroyed on forced kill");
+    assert.equal(hungState.outDestroyCalls, 1, "outSocket should be force-destroyed when onExit never fired");
+    assert.equal(hungState.workerDisposeCalls, 1, "conoutSocketWorker.dispose() should run on forced kill");
+    hungState.triggerExit(1);
+    assert.equal(await hungSession.dispose(), true);
+    assert.equal(hungState.workerDisposeCalls, 1, "late onExit + dispose must not re-arm worker drain timer");
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
@@ -166,7 +255,7 @@ test("default PowerShell session runs commands in workspace and reports exit", {
       );
       const exited = new Promise<{ exitCode: number }>(resolve => session!.onExit(resolve));
       session.write("exit 7\r");
-      const info = await Promise.race([exited, new Promise<never>((_, reject) => setTimeout(() => reject(new Error("PowerShell exit timeout")), 15000))]);
+      const info = await raceWithTimeout(exited, 15000, "PowerShell exit timeout");
       assert.equal(info.exitCode, 7);
     } finally {
       if (session) await session.dispose();
@@ -193,10 +282,7 @@ describe("NodePtyExecutor (Windows ConPTY)", { skip: !IS_WINDOWS || process.env.
       });
       const exitPromise = new Promise<void>((resolve) => session.onExit(() => resolve()));
       session.write("exit\r\n");
-      await Promise.race([
-        exitPromise,
-        new Promise<never>((_, reject) => setTimeout(() => reject(new Error("PowerShell exit event timeout")), 15000)),
-      ]);
+      await raceWithTimeout(exitPromise, 15000, "PowerShell exit event timeout");
       assert.ok(session.exitInfo !== undefined);
     } finally {
       await session.dispose();

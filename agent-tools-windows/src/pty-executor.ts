@@ -21,9 +21,24 @@ import type {
   PtySessionInfo,
 } from "@zero/agent-tools-core";
 
+interface NativeDestroyableSocket {
+  readonly destroyed?: boolean;
+  destroy?: () => void;
+}
+
+/** node-pty WindowsTerminal._agent 的最小内部形状（用于回收 ConPTY DLL 泄漏句柄） */
+interface NativeWindowsPtyAgent {
+  _conoutSocketWorker?: { dispose?: () => void };
+  _inSocket?: NativeDestroyableSocket;
+  _outSocket?: NativeDestroyableSocket;
+  inSocket?: NativeDestroyableSocket;
+  outSocket?: NativeDestroyableSocket;
+}
+
 /** node-pty 原生模块的最小形状（避免编译期依赖其类型） */
 interface NativePtyProcess {
   readonly pid?: number;
+  readonly _agent?: NativeWindowsPtyAgent;
   write(data: string): void;
   resize(cols: number, rows: number): void;
   kill(signal?: string): void;
@@ -86,6 +101,7 @@ class ConPtySession implements PtySession {
   private readonly exitHandlers = new Set<(info: PtyExitInfo) => void>();
   private readonly buffer: OutputRingBuffer;
   private readonly graceMs: number;
+  private conoutWorkerDisposed = false;
 
   constructor(
     terminalId: string,
@@ -103,10 +119,45 @@ class ConPtySession implements PtySession {
       for (const h of this.dataHandlers) h(data);
     });
     native.onExit(({ exitCode, signal }) => {
-      if (this._exitInfo) return;
+      if (this._exitInfo) {
+        this.releaseNativeHandles(false);
+        return;
+      }
       this._exitInfo = { exitCode, signal: signal !== undefined ? String(signal) : undefined };
+      this.releaseNativeHandles(false);
       for (const h of this.exitHandlers) h(this._exitInfo);
     });
+  }
+
+  /**
+   * 规避 node-pty@1.1.0 在 useConptyDll: true 下的 Windows 句柄泄漏：
+   * 1. 子进程自然退出（_$onProcessExit）时不会销毁 _inSocket，也不会调用 _conoutSocketWorker.dispose()；
+   * 2. kill() 仅在 _outSocket.on('data') 中调用 _conoutSocketWorker.dispose()，若进程退出前无新输出则永不触发；
+   * 泄漏的 conoutSocketWorker 线程会持续占住事件循环导致测试/CLI 挂死，并在 Electron 中持续泄漏内存与线程。
+   */
+  private releaseNativeHandles(destroyOutSocket: boolean): void {
+    const agent = this.native._agent;
+    if (!agent) return;
+
+    const inSocket = agent._inSocket ?? agent.inSocket;
+    if (inSocket && !inSocket.destroyed && typeof inSocket.destroy === "function") {
+      try { inSocket.destroy(); } catch {}
+    }
+
+    if (destroyOutSocket) {
+      const outSocket = agent._outSocket ?? agent.outSocket;
+      if (outSocket && !outSocket.destroyed && typeof outSocket.destroy === "function") {
+        try { outSocket.destroy(); } catch {}
+      }
+    }
+
+    if (!this.conoutWorkerDisposed) {
+      this.conoutWorkerDisposed = true;
+      const worker = agent._conoutSocketWorker;
+      if (worker && typeof worker.dispose === "function") {
+        try { worker.dispose(); } catch {}
+      }
+    }
   }
 
   get exitInfo(): PtyExitInfo | undefined {
@@ -124,7 +175,10 @@ class ConPtySession implements PtySession {
   }
 
   async kill(): Promise<PtyExitInfo> {
-    if (this._exitInfo) return this._exitInfo;
+    if (this._exitInfo) {
+      this.releaseNativeHandles(false);
+      return this._exitInfo;
+    }
     // Windows：node-pty kill 不接受信号参数（ConPTY 内部 taskkill 语义）
     try { this.native.kill(); } catch {}
     const deadline = Date.now() + this.graceMs;
@@ -141,14 +195,21 @@ class ConPtySession implements PtySession {
     if (!this._exitInfo) {
       // 有界收尾：避免 ConPTY 句柄卡死导致应用退出无限阻塞
       this._exitInfo = { exitCode: -1, signal: "SIGKILL" };
+      this.releaseNativeHandles(true);
       for (const h of this.exitHandlers) h(this._exitInfo);
+    } else {
+      this.releaseNativeHandles(false);
     }
     return this._exitInfo;
   }
 
   async dispose(): Promise<boolean> {
     if (!this.registry.has(this)) return false;
-    if (!this._exitInfo) await this.kill();
+    if (!this._exitInfo) {
+      await this.kill();
+    } else {
+      this.releaseNativeHandles(false);
+    }
     this.buffer.clear();
     this.registry.delete(this);
     return true;
