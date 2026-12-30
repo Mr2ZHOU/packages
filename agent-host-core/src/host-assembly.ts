@@ -9,7 +9,7 @@
  * Electron 专属能力（safeStorage、keychain、webview）只在本机后端装配。
  */
 
-import type { InvokeHandlerFn, StreamHandlerFn, DomainHandlers, ServerRegistrar } from "@zero/transport-contract";
+import type { InvokeHandlerFn, StreamHandlerFn, DomainHandlers, ServerRegistrar, RequestContext } from "@zero/transport-contract";
 export type { DomainHandlers, ServerRegistrar } from "@zero/transport-contract";
 
 /**
@@ -58,7 +58,7 @@ export class HostAssembly {
    * WS stream 协议原生带 domain/action，直接透传。
    */
   attachToProxy(server: {
-    onInvoke?: (handler: (params: unknown) => Promise<unknown>) => void;
+    onInvoke?: (handler: (params: unknown, signal?: AbortSignal) => Promise<unknown>) => void;
     onStream?: (handler: (params: unknown, signal: AbortSignal) => AsyncIterable<unknown>) => void;
   }): void {
     const invokeRoutes = new Map<string, InvokeHandlerFn>();
@@ -72,7 +72,7 @@ export class HostAssembly {
       }
     }
 
-    server.onInvoke?.(async (params) => {
+    server.onInvoke?.(async (params, signal) => {
       const envelope = params as { __route?: { domain: string; action: string }; args?: unknown };
       const route = envelope.__route;
       if (!route?.domain || !route.action) {
@@ -82,7 +82,10 @@ export class HostAssembly {
       if (!handler) {
         throw new Error(`no invoke handler for ${route.domain}:${route.action}`);
       }
-      return handler(envelope.args);
+      const context: RequestContext | undefined = signal
+        ? { requestId: "", clientId: "proxy", signal }
+        : undefined;
+      return handler(envelope.args, context);
     });
 
     server.onStream?.((params, signal) => {

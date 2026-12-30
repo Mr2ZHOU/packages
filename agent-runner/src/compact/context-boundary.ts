@@ -5,6 +5,16 @@ export interface CompactionBoundaryOptions {
    * Defaults to 0 (compact the entire in-progress turn into `prefix`).
    */
   keepRecentToolBatches?: number;
+  /**
+   * Optional predicate inspected on the candidate preserved `tail` of an
+   * in-progress turn. Returning `true` drops the tail into `prefix` (tail=[])
+   * so duplicate or dead-prefix-poisoned batches are never carried verbatim
+   * across compaction boundaries.
+   */
+  shouldDropTail?: (
+    tail: readonly Record<string, unknown>[],
+    prefix: readonly Record<string, unknown>[],
+  ) => boolean;
 }
 
 function hasValidToolPairs(span: readonly Record<string, unknown>[]): boolean {
@@ -58,13 +68,13 @@ export function selectCompactionBoundary(
       const splitAt = batchStarts[batchStarts.length - keepBatches]!;
       const prefix = messages.slice(0, splitAt);
       const tail = messages.slice(splitAt);
-      if (hasValidToolPairs(prefix) && hasValidToolPairs(tail)) {
+      if (hasValidToolPairs(prefix) && hasValidToolPairs(tail) && !options?.shouldDropTail?.(tail, prefix)) {
         return { prefix: [...prefix], tail: [...tail] };
       }
     } else if (lastUser > 0) {
       const prefix = messages.slice(0, lastUser);
       const tail = messages.slice(lastUser);
-      if (hasValidToolPairs(prefix) && hasValidToolPairs(tail)) {
+      if (hasValidToolPairs(prefix) && hasValidToolPairs(tail) && !options?.shouldDropTail?.(tail, prefix)) {
         return { prefix: [...prefix], tail: [...tail] };
       }
     }

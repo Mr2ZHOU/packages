@@ -17,7 +17,7 @@
   "scripts": {
     "build": "tsc -b",
     "build:test": "tsc -b tsconfig.test.json",
-    "test": "npm run build && npm run build:test && node --test dist/request-budget.test.js dist/__test__/*.test.js src/__test__/longlived.test.mjs",
+    "test": "npm run build && npm run build:test && node --test dist/request-budget.test.js dist/compact/context-boundary.test.js dist/__test__/*.test.js src/__test__/longlived.test.mjs",
     "clean": "rm -rf dist .tsbuildinfo"
   },
   "dependencies": {

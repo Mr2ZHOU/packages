@@ -8,7 +8,7 @@
   "bin": { "proxy-agent": "./dist/cli.js" },
   "exports": { ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" } },
   "files": ["dist"],
-  "scripts": { "build": "tsc -b", "test": "npm run build && node dist/index.smoke.js", "clean": "rm -rf dist .tsbuildinfo" },
+  "scripts": { "build": "tsc -b", "test": "npm run build && node dist/index.smoke.js && node --test dist/*.test.js", "clean": "rm -rf dist .tsbuildinfo" },
   "dependencies": {
     "@zero/agent-transport": "file:../agent-transport",
     "@zero/transport-contract": "file:../transport-contract",

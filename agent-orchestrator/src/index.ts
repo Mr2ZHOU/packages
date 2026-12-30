@@ -48,7 +48,20 @@ export {
   type RunReadOnlySwarmOptions,
   type SwarmRunResult,
 } from "./readonly-swarm.js";
-export type { OrchestrationCtx, OrchestratorLike, RunRoleParams, RunRoleResult, OrchestrationEventNoDepth } from "./types.js";
+export type {
+  OrchestrationCtx,
+  OrchestratorLike,
+  RunRoleParams,
+  RunRoleResult,
+  OrchestrationEventNoDepth,
+  RunBudgetPolicy,
+  LoopBreakerKind,
+  LoopBreakerAction,
+  LoopBreakerEvent,
+  LoopBreakerConfig,
+  CompactionRecord,
+  ForceSynthesisSignal,
+} from "./types.js";
 export type { OrchestratorRole, OrchestratorRule, OrchestratorSkill, OrchestratorCommand } from "./role-contract.js";
 // Phase 4: HITL refinement
 // @deprecated 安全判定收敛至 @zero/agent-security PolicyEngine（agent-security-impl）；

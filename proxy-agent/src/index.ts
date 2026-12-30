@@ -29,7 +29,7 @@ export const DEFAULT_OPTIONS: Omit<ProxyAgentOptions, "bindAddress"> = {
   heartbeatMissLimit: 3,
 };
 
-export type InvokeHandlerFn = (params: unknown) => Promise<unknown>;
+export type InvokeHandlerFn = (params: unknown, signal?: AbortSignal) => Promise<unknown>;
 /**
  * stream handler：request 形状对齐 agent-transport TransportServer 契约
  * （{ requestId, domain, action, params }）——domain/action 是路由字段，
@@ -73,6 +73,7 @@ export class ProxyAgentServer {
   private wss: WebSocketServerType | null = null;
   private readonly clients = new Set<ClientConnection>();
   private readonly dedup = new Map<string, DedupEntry>();
+  private readonly activeInvokes = new Set<AbortController>();
   private readonly activeStreams = new Map<string, AbortController>();
   private readonly subscriptions = new Map<string, Set<ClientConnection>>();
   private token = "";
@@ -139,6 +140,8 @@ export class ProxyAgentServer {
     // ① 广播 shutdown 通知
     this.broadcastEvent("__server__", "server-shutting-down", { reason });
     // ② 终止运行中任务 + 宿主落盘
+    for (const controller of this.activeInvokes) controller.abort();
+    this.activeInvokes.clear();
     for (const controller of this.activeStreams.values()) controller.abort();
     this.activeStreams.clear();
     await this.handlers.onShutdown?.(reason);
@@ -179,7 +182,14 @@ export class ProxyAgentServer {
 
     if (this.state === "listening" && this.clients.size === 0) this.refreshIdleTimer();
 
-    const body = await readBody(req);
+    let body: string;
+    try {
+      body = await readBody(req);
+    } catch {
+      if (!res.destroyed && !res.writableEnded) res.writeHead(400).end();
+      return;
+    }
+    if (req.aborted || res.destroyed) return;
     let envelope: { requestId?: string; params?: unknown; options?: { retryable?: boolean } };
     try {
       envelope = JSON.parse(body);
@@ -204,12 +214,28 @@ export class ProxyAgentServer {
       return;
     }
 
+    const controller = new AbortController();
+    const onAbort = () => {
+      if (!res.writableEnded) controller.abort();
+    };
+    req.once("aborted", onAbort);
+    res.once("close", onAbort);
+    if (req.aborted || res.destroyed) controller.abort();
+    this.activeInvokes.add(controller);
+
     let response: unknown;
     try {
-      const data = await this.handlers.onInvoke?.(envelope.params);
+      const data = await this.handlers.onInvoke?.(envelope.params, controller.signal);
       response = { ok: true, requestId, data: data ?? null };
     } catch (error) {
       response = { ok: false, requestId, error: { code: "INTERNAL", message: error instanceof Error ? error.message : String(error) } };
+    } finally {
+      this.activeInvokes.delete(controller);
+      req.off("aborted", onAbort);
+      res.off("close", onAbort);
+    }
+    if (controller.signal.aborted || res.destroyed || res.writableEnded) {
+      return;
     }
     this.dedup.set(requestId, { response, expiresAt: Date.now() + DEDUP_WINDOW_MS, executed: true });
     res.writeHead(200, { "Content-Type": "application/json" });

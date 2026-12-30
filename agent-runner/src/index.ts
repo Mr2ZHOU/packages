@@ -13,9 +13,69 @@
  */
 import type { AgentRunner } from "@zero/agent-types";
 import { SdkRunner, type SdkRunnerOptions } from "./sdk-runner.js";
-import { OpenAiRunner } from "./openai-runner.js";
+import {
+  OpenAiRunner,
+  READ_ONLY_INSPECTION_TOOLS,
+  NON_MUTATING_META_TOOLS,
+  createForceSynthesisController,
+  describeReadOnlyToolCall,
+  formatShellToolResultForWire,
+  formatToolResultForWire,
+  isBuiltInReadOnlySkillScript,
+  type CompactionRecord,
+  type ForceSynthesisController,
+  type ForceSynthesisSignal,
+  type MicroPruneConfig,
+  type OpenAiRunOptions,
+  type OpenAiRunnerResult,
+  type ReadEvidenceEntry,
+  type RunBudgetPolicy,
+  type ToolAccessClass,
+} from "./openai-runner.js";
+export {
+  classifyAndCanonicalizeShellCommand,
+  extractShellCommandTarget,
+  type ShellCommandClassification,
+} from "./shell-read-classifier.js";
+export {
+  UniversalLoopBreaker,
+  DEFAULT_LOOP_BREAKER_CONFIG,
+  type LoopBreakerAction,
+  type LoopBreakerBatchDecision,
+  type LoopBreakerCallInput,
+  type LoopBreakerCallOutcome,
+  type LoopBreakerConfig,
+  type LoopBreakerEvent,
+  type LoopBreakerKind,
+  type ResolvedLoopBreakerConfig,
+} from "./loop-breaker.js";
+export {
+  selectCompactionBoundary,
+  type CompactionBoundaryOptions,
+} from "./compact/context-boundary.js";
 
-export { SdkRunner, OpenAiRunner };
+export {
+  SdkRunner,
+  OpenAiRunner,
+  READ_ONLY_INSPECTION_TOOLS,
+  NON_MUTATING_META_TOOLS,
+  createForceSynthesisController,
+  describeReadOnlyToolCall,
+  formatShellToolResultForWire,
+  formatToolResultForWire,
+  isBuiltInReadOnlySkillScript,
+};
+export type {
+  CompactionRecord,
+  ForceSynthesisController,
+  ForceSynthesisSignal,
+  MicroPruneConfig,
+  OpenAiRunOptions,
+  OpenAiRunnerResult,
+  ReadEvidenceEntry,
+  RunBudgetPolicy,
+  ToolAccessClass,
+};
 export type { SdkRunnerOptions } from "./sdk-runner.js";
 export { estimateRequestBudget, type ObservedPromptUsage, type RequestBudget, type RequestBudgetInput } from "./request-budget.js";
 export { buildSdkEnv, type SdkEnvOptions } from "./env.js";

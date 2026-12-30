@@ -4,7 +4,17 @@ import type { PolicyEngine } from "@zero/agent-security";
 import type { OrchestratorRole } from "./role-contract.js";
 import type { AgentRegistry } from "./agent-registry.js";
 import type { TeamLog, TeamLogEntry } from "./team-log.js";
-import type { OrchestrationCtx, OrchestratorLike, RunRoleParams, RunRoleResult, OrchestrationEventNoDepth } from "./types.js";
+import type {
+  OrchestrationCtx,
+  OrchestratorLike,
+  RunRoleParams,
+  RunRoleResult,
+  OrchestrationEventNoDepth,
+  RunBudgetPolicy,
+  LoopBreakerConfig,
+  CompactionRecord,
+  LoopBreakerEvent,
+} from "./types.js";
 import { assembleRuntime, type AgentRuntime } from "./runtime.js";
 import { buildSystemPrompt } from "./system-prompt.js";
 import { fireHook, inheritHooks } from "./hook-utils.js";
@@ -58,6 +68,10 @@ export interface OrchestratorOpts {
   providerCapabilities?: RunOptions["providerCapabilities"];
   /** 非系统预算告警信号回调（与 trailing user advisory 并行发出）。 */
   onBudgetAdvisory?: (advisory: BudgetAdvisory) => void;
+  /** 默认软/硬轮次、工具调用与压缩预算策略（可在单次 runRole 中覆盖）。 */
+  defaultBudgetPolicy?: RunBudgetPolicy;
+  /** 默认通用滑动窗口循环断路器配置（可在单次 runRole 中覆盖）。 */
+  defaultLoopBreaker?: LoopBreakerConfig;
   /**
    * Business tool map builder: given a role, return its business tool map (vault/comfy/cli etc).
    * Orchestrator appends orchestration tools (delegate / handoff / ...) on top.
@@ -87,15 +101,6 @@ export interface OrchestratorOpts {
   }) => Promise<string | undefined>;
 }
 
-/**
- * Cumulative counts for exploratory-loop detection in sub-agent bubbles.
- * Keyed by toolName (stripped). Tracks consecutive calls, not total.
- */
-interface ExplorationTracker {
-  consecutiveSame: number;
-  lastToolName: string;
-}
-
 export class Orchestrator implements OrchestratorLike {
   readonly registry: AgentRegistry;
   readonly teamLog: TeamLog;
@@ -109,6 +114,8 @@ export class Orchestrator implements OrchestratorLike {
   private readonly resolveToolDomain?: RunOptions["resolveToolDomain"];
   private readonly providerCapabilities?: RunOptions["providerCapabilities"];
   private readonly onBudgetAdvisory?: (advisory: BudgetAdvisory) => void;
+  private readonly defaultBudgetPolicy?: RunBudgetPolicy;
+  private readonly defaultLoopBreaker?: LoopBreakerConfig;
   private readonly buildToolMap: (role: OrchestratorRole) => Map<string, Tool>;
   private readonly extractArtifacts: (toolCalls: RecordedToolCall[]) => string[];
   private readonly onOrchestrationEvent?: (ev: OrchestrationEvent) => void;
@@ -127,6 +134,8 @@ export class Orchestrator implements OrchestratorLike {
     this.resolveToolDomain = opts.resolveToolDomain;
     this.providerCapabilities = opts.providerCapabilities;
     this.onBudgetAdvisory = opts.onBudgetAdvisory;
+    this.defaultBudgetPolicy = opts.defaultBudgetPolicy;
+    this.defaultLoopBreaker = opts.defaultLoopBreaker;
     this.buildToolMap = opts.buildToolMap;
     this.extractArtifacts = opts.extractArtifacts ?? defaultExtractArtifacts;
     this.onOrchestrationEvent = opts.onOrchestrationEvent;
@@ -245,7 +254,12 @@ export class Orchestrator implements OrchestratorLike {
     let toolCalls: RecordedToolCall[] = [];
     let finishReason: RunRoleResult["finishReason"];
     let usage: RunnerUsage | undefined;
+    let compactions: CompactionRecord[] | undefined;
+    let loopBreakerEvents: LoopBreakerEvent[] | undefined;
     let success = false;
+
+    const effectiveBudgetPolicy = p.budgetPolicy ?? this.defaultBudgetPolicy;
+    const effectiveLoopBreaker = p.loopBreaker ?? this.defaultLoopBreaker;
 
     // 周期性心跳：所有层级（含 depth=0 顶层直跑）每 30s 发送 __heartbeat 事件，
     // 即使 LLM API 无响应 / 长工具执行也能重置客户端 stall timer，防止 "流超时无数据" 误触发。
@@ -295,11 +309,20 @@ export class Orchestrator implements OrchestratorLike {
         // 优先使用按 agentRunId 隔离的 todo 访问器，消除多 Worker 并发串扰；
         // 未提供时保留单 Agent `getPendingTodos` 向后兼容。
         ...(scopedGetPendingTodos ? { getPendingTodos: scopedGetPendingTodos } : {}),
-      });
+        ...(effectiveBudgetPolicy ? { budgetPolicy: effectiveBudgetPolicy } : {}),
+        ...(effectiveLoopBreaker ? { loopBreaker: effectiveLoopBreaker } : {}),
+        ...(p.forceSynthesisSignal ? { forceSynthesisSignal: p.forceSynthesisSignal } : {}),
+      } as RunOptions);
+      const extendedResult = result as typeof result & {
+        compactions?: CompactionRecord[];
+        loopBreakerEvents?: LoopBreakerEvent[];
+      };
       finalText = result.finalText;
       finishReason = result.finishReason;
       toolCalls = result.toolCalls;
       usage = result.usage;
+      compactions = extendedResult.compactions;
+      loopBreakerEvents = extendedResult.loopBreakerEvents;
       success = true;
     } finally {
       p.callbacks.onAgentStatus?.({ agentRunId, ...parent, roleId: p.role.name, status: p.signal?.aborted ? "cancelled" : success ? "completed" : "failed" });
@@ -328,6 +351,8 @@ export class Orchestrator implements OrchestratorLike {
       toolCalls,
       ...(finishReason ? { finishReason } : {}),
       ...(usage ? { usage } : {}),
+      ...(compactions && compactions.length > 0 ? { compactions } : {}),
+      ...(loopBreakerEvents && loopBreakerEvents.length > 0 ? { loopBreakerEvents } : {}),
       artifacts: this.extractArtifacts(toolCalls),
       durationMs: Date.now() - start,
     };
@@ -341,22 +366,17 @@ export class Orchestrator implements OrchestratorLike {
   /**
    * Build sub-agent callbacks (bubble).
    *
-   * - token / tool_call / tool_result / thinking: forwarded to outer.
+   * - token / tool_call / tool_result / thinking / loop-breaker / compaction: forwarded to outer.
    * - On onToolResult: accumulate sub-agent tool count; emit progress every
    *   3 tools or 5s via outer.__delegateProgress(role, toolsCompleted, currentTool).
-   * - P1: Exploratory-loop detection. If the same tool is called consecutively
-   *   >= 5 times on the same sub-agent, emit a warning event and log to console
-   *   so operators can intervene (rather than silently burning tokens).
+   * - Loop detection & circuit breaking are handled uniformly inside OpenAiRunner
+   *   (`UniversalLoopBreaker`) across both depth === 0 and all delegated sub-agents.
    */
   private makeBubble(outer: RunnerCallbacks, subRoleName: string): RunnerCallbacks {
     let toolsCompleted = 0;
     let lastEmit = 0;
     const PROGRESS_INTERVAL_MS = 5000;
     const PROGRESS_TOOL_STEP = 3;
-
-    // P1: Exploratory-loop tracker
-    const EXCESSIVE_CONSECUTIVE_THRESHOLD = 5;
-    const tracker: ExplorationTracker = { consecutiveSame: 0, lastToolName: "" };
 
     const emitProgress = (currentTool: string): void => {
       const now = Date.now();
@@ -375,35 +395,10 @@ export class Orchestrator implements OrchestratorLike {
       }
     };
 
-    const detectExploratoryLoop = (toolName: string): void => {
-      if (toolName === tracker.lastToolName) {
-        tracker.consecutiveSame++;
-        if (tracker.consecutiveSame === EXCESSIVE_CONSECUTIVE_THRESHOLD) {
-          const msg = [
-            "⚠ Exploratory loop detected in sub-agent",
-            "role=" + subRoleName,
-            "tool=" + toolName,
-            "consecutiveCalls=" + tracker.consecutiveSame,
-            "suggestion=Consider delegating to avoid burning context. A sub-agent has its own isolated context and won't pollute the parent's token budget.",
-          ].join(" | ");
-          console.warn("[orchestrator] " + msg);
-          // Also emit as a lightweight thinking signal so UI can show it
-          outer.onThinking?.(
-            "⚠ " + subRoleName + " has called " + toolName + " " + tracker.consecutiveSame +
-            " times in a row. May be stuck in an exploratory loop. Consider delegating."
-          );
-        }
-      } else {
-        tracker.consecutiveSame = 1;
-        tracker.lastToolName = toolName;
-      }
-    };
-
+    const outerRec = outer as Record<string, unknown>;
     return {
       onToken: (t) => outer.onToken(t),
       onToolCall: (n, p, id) => {
-        // Track before calling outer, so we can catch the tool name
-        detectExploratoryLoop(n);
         outer.onToolCall(n, p, id);
       },
       onToolResult: (n, r, id) => {
@@ -414,6 +409,8 @@ export class Orchestrator implements OrchestratorLike {
       onThinking: outer.onThinking ? (c) => outer.onThinking!(c) : undefined,
       onAgentStatus: outer.onAgentStatus,
       onToolLifecycle: outer.onToolLifecycle,
+      ...(typeof outerRec.onLoopBreaker === "function" ? { onLoopBreaker: outerRec.onLoopBreaker } : {}),
+      ...(typeof outerRec.onCompactionRecord === "function" ? { onCompactionRecord: outerRec.onCompactionRecord } : {}),
       ...inheritHooks(outer),
     } as RunnerCallbacks;
   }

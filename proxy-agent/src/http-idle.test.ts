@@ -80,3 +80,70 @@ test("HTTP invoke preserves multi-byte UTF-8 text split across chunk boundaries"
     assert.equal((received as { text?: string })?.text?.includes("\uFFFD"), false);
   } finally { if (server.sessionState !== "exited") await server.shutdown("test complete"); }
 });
+
+test("aborted HTTP invoke propagates AbortSignal and does not poison dedup cache", async () => {
+  let invocations = 0;
+  let firstAborted = false;
+  let firstStarted!: () => void;
+  const startedPromise = new Promise<void>(resolve => { firstStarted = resolve; });
+  let firstFinished!: () => void;
+  const finishedPromise = new Promise<void>(resolve => { firstFinished = resolve; });
+
+  const server = new ProxyAgentServer({ idleTimeoutMs: 5000 }, {
+    onInvoke: async (_params, signal) => {
+      invocations++;
+      if (invocations === 1) {
+        firstStarted();
+        return await new Promise<string>((resolve, reject) => {
+          const timer = setTimeout(() => { firstFinished(); resolve("too-late"); }, 5000);
+          signal?.addEventListener("abort", () => {
+            clearTimeout(timer);
+            firstAborted = true;
+            firstFinished();
+            reject(new Error("aborted"));
+          }, { once: true });
+        });
+      }
+      assert.equal(signal?.aborted, false);
+      return "retry-ok";
+    },
+  });
+  const { address, token } = await server.listen();
+  try {
+    const controller = new AbortController();
+    const abortedFetch = fetch(`http://${address}/invoke`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+      body: JSON.stringify({ requestId: "abort-retry-id", params: { step: 1 } }),
+      signal: controller.signal,
+    }).catch(() => null);
+
+    await startedPromise;
+    controller.abort();
+    await abortedFetch;
+    await finishedPromise;
+    assert.equal(firstAborted, true);
+
+    // Retry with the exact same requestId MUST re-execute rather than replay an aborted error.
+    const retry = await fetch(`http://${address}/invoke`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+      body: JSON.stringify({ requestId: "abort-retry-id", params: { step: 2 } }),
+    });
+    assert.equal(retry.status, 200);
+    const body = await retry.json() as { ok: boolean; data: unknown };
+    assert.equal(body.ok, true);
+    assert.equal(body.data, "retry-ok");
+    assert.equal(invocations, 2);
+
+    // Normal completed request is cached in the 30s dedup window.
+    const replay = await fetch(`http://${address}/invoke`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+      body: JSON.stringify({ requestId: "abort-retry-id", params: { step: 3 } }),
+    });
+    assert.equal(replay.status, 200);
+    assert.equal((await replay.json() as { data: unknown }).data, "retry-ok");
+    assert.equal(invocations, 2);
+  } finally { if (server.sessionState !== "exited") await server.shutdown("test complete"); }
+});

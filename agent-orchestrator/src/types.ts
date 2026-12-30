@@ -5,6 +5,66 @@ import type { BuildSystemPromptOptions } from "./system-prompt.js";
 import type { TeamLog } from "./team-log.js";
 import type { BudgetAdvisory } from "./token-budget.js";
 
+export interface RunBudgetPolicy {
+  readonly softToolCalls?: number;
+  readonly hardToolCalls?: number;
+  readonly softRounds?: number;
+  readonly hardRounds?: number;
+  readonly maxCompactions?: number;
+  readonly forceSynthesisOnHardLimit?: boolean;
+  readonly maxLiveRefills?: number;
+  readonly refillRounds?: number;
+  readonly refillToolCalls?: number;
+}
+
+export type LoopBreakerKind =
+  | "canonical_duplicate"
+  | "post_compact_reread"
+  | "shared_prefix_thrashing"
+  | "low_unique_target_ratio";
+
+export type LoopBreakerAction =
+  | "dedup_stub"
+  | "steer_warning"
+  | "force_final_synthesis";
+
+export interface LoopBreakerEvent {
+  readonly timestamp: string;
+  readonly atToolIndex: number;
+  readonly kind: LoopBreakerKind;
+  readonly action: LoopBreakerAction;
+  readonly detail: string;
+}
+
+export interface LoopBreakerConfig {
+  readonly windowSize?: number;
+  readonly dupWindowSize?: number;
+  readonly dupBreakThreshold?: number;
+  readonly postCompactBreakThreshold?: number;
+  readonly prefixMinChars?: number;
+  readonly prefixWindowSize?: number;
+  readonly prefixWarnThreshold?: number;
+  readonly prefixBreakThreshold?: number;
+  readonly minCallsForTargetRatio?: number;
+  readonly minUniqueTargetRatio?: number;
+  readonly activeDupBreakCount?: number;
+}
+
+export interface CompactionRecord {
+  readonly timestamp: string;
+  readonly atToolIndex: number;
+  readonly beforeTokens: number;
+  readonly afterTokens: number;
+  readonly segmentsCompacted: number;
+  readonly reason?: string;
+}
+
+export interface ForceSynthesisSignal {
+  readonly requested: boolean;
+  readonly reason?: string;
+  readonly version?: number;
+}
+
 /** OrchestrationEvent 去掉 depth 后的形态：tools 内部只关心业务字段，depth 由 orchestrator 注入。 */
 export type OrchestrationEventNoDepth = OrchestrationEvent extends infer E
   ? E extends { depth: number }
@@ -116,6 +176,12 @@ export interface RunRoleParams {
   onRoundEnd?: RunOptions["onRoundEnd"];
   /** 非系统预算告警信号回调（与 trailing user advisory 并行发出，绝不修改 `system` 前缀）。 */
   onBudgetAdvisory?: (advisory: BudgetAdvisory) => void;
+  /** 可配置软/硬轮次、工具调用与压缩预算（透传给 OpenAiRunner）。 */
+  budgetPolicy?: RunBudgetPolicy;
+  /** 通用滑动窗口循环断路器覆盖配置（透传给 OpenAiRunner）。 */
+  loopBreaker?: LoopBreakerConfig;
+  /** 运行态「立即汇总结论」强制收敛信号（透传给 OpenAiRunner）。 */
+  forceSynthesisSignal?: ForceSynthesisSignal;
 }
 
 export interface RunRoleResult {
@@ -124,6 +190,10 @@ export interface RunRoleResult {
   finishReason?: import("@zero/agent-types").RunnerResult["finishReason"];
   /** 本次运行累计的真实或估算 Token / Cache 用量（透传自 `RunnerResult.usage`）。 */
   usage?: RunnerUsage;
+  /** 本次运行期间产生的上下文压缩遥测记录（透传自 OpenAiRunner）。 */
+  compactions?: CompactionRecord[];
+  /** 本次运行期间产生的循环断路器事件（透传自 OpenAiRunner）。 */
+  loopBreakerEvents?: LoopBreakerEvent[];
   artifacts: string[];
   durationMs: number;
 }

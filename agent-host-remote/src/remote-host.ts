@@ -47,9 +47,9 @@ export async function startRemoteHost(deps: RemoteHostDeps, options: RemoteHostO
   }
 
   const handlers: ProxyServerHandlers = {
-    onInvoke: async (params) => {
+    onInvoke: async (params, signal) => {
       // invoke 信封：{ __route: { domain, action }, args }（HostAssembly.attachToProxy 约定）
-      return hostInvoke(host, params);
+      return hostInvoke(host, params, signal);
     },
     onStream: (params, signal) => hostStream(host, params, signal),
     onShutdown: async (reason) => {
@@ -79,7 +79,7 @@ export async function startRemoteHost(deps: RemoteHostDeps, options: RemoteHostO
 }
 
 /** invoke 分派（复用 HostAssembly 的 __route 约定；经内部装配避免重复实现） */
-async function hostInvoke(host: HostAssembly, params: unknown): Promise<unknown> {
+async function hostInvoke(host: HostAssembly, params: unknown, signal?: AbortSignal): Promise<unknown> {
   const envelope = params as { __route?: { domain: string; action: string }; args?: unknown };
   const route = envelope.__route;
   if (!route?.domain || !route.action) {
@@ -87,10 +87,10 @@ async function hostInvoke(host: HostAssembly, params: unknown): Promise<unknown>
   }
   // HostAssembly 未直接暴露 invoke 分派，这里经 attachToProxy 的单 handler 语义复用：
   // 装配到内存 server 桩再调用（保持单一分派实现）。
-  let handler: ((p: unknown) => Promise<unknown>) | undefined;
+  let handler: ((p: unknown, s?: AbortSignal) => Promise<unknown>) | undefined;
   host.attachToProxy({ onInvoke: (h) => { handler = h; } });
   if (!handler) throw new Error("no invoke handlers registered");
-  return handler(params);
+  return handler(params, signal);
 }
 
 /** stream 分派（复用 HostAssembly.attachToProxy 的 stream handler）。

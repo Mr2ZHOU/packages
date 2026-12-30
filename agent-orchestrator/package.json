@@ -14,7 +14,7 @@
   "files": ["dist"],
   "scripts": {
     "build": "tsc -b",
-    "test": "npm run build && node dist/index.smoke.js",
+    "test": "npm run build && node dist/index.smoke.js && node --test dist/__test__/*.test.js",
     "clean": "rm -rf dist .tsbuildinfo"
   },
   "dependencies": {

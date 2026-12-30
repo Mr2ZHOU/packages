@@ -1,5 +1,5 @@
 import OpenAI from "openai";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type {
   AgentRunner,
   RunOptions,
@@ -17,6 +17,98 @@ import type { PolicyDomain, PolicyEngine, PolicyRequest, WorkspaceScope } from "
 import { estimateRequestBudget, type ObservedPromptUsage } from "./request-budget.js";
 import { selectCompactionBoundary } from "./compact/context-boundary.js";
 import { estimateTokens } from "./compact/token-counter.js";
+import {
+  classifyAndCanonicalizeShellCommand,
+  type ShellCommandClassification,
+} from "./shell-read-classifier.js";
+import {
+  UniversalLoopBreaker,
+  type LoopBreakerConfig,
+  type LoopBreakerEvent,
+} from "./loop-breaker.js";
+
+export interface RunBudgetPolicy {
+  readonly softToolCalls?: number;
+  readonly hardToolCalls?: number;
+  readonly softRounds?: number;
+  readonly hardRounds?: number;
+  readonly maxCompactions?: number;
+  readonly forceSynthesisOnHardLimit?: boolean;
+  readonly maxLiveRefills?: number;
+  readonly refillRounds?: number;
+  readonly refillToolCalls?: number;
+}
+
+export interface CompactionRecord {
+  readonly timestamp: string;
+  readonly atToolIndex: number;
+  readonly beforeTokens: number;
+  readonly afterTokens: number;
+  readonly segmentsCompacted: number;
+  readonly reason?: string;
+}
+
+export interface ForceSynthesisSignal {
+  readonly requested: boolean;
+  readonly reason?: string;
+  readonly version?: number;
+}
+
+export interface ForceSynthesisController {
+  readonly signal: ForceSynthesisSignal;
+  request(reason?: string): void;
+  reset(): void;
+}
+
+export function createForceSynthesisController(): ForceSynthesisController {
+  let requested = false;
+  let reason: string | undefined;
+  let version = 0;
+  const signal: ForceSynthesisSignal = {
+    get requested() { return requested; },
+    get reason() { return reason; },
+    get version() { return version; },
+  };
+  return {
+    signal,
+    request(nextReason?: string) {
+      requested = true;
+      reason = nextReason;
+      version++;
+    },
+    reset() {
+      requested = false;
+      reason = undefined;
+    },
+  };
+}
+
+export interface MicroPruneConfig {
+  readonly keepRecentToolResults?: number;
+  readonly minBytesToPrune?: number;
+}
+
+export interface OpenAiRunOptions extends RunOptions {
+  /** Configurable soft/hard step, tool-call, and compaction budgets with graceful forced synthesis. */
+  budgetPolicy?: RunBudgetPolicy;
+  /** Optional overrides for the universal sliding-window loop breaker. */
+  loopBreaker?: LoopBreakerConfig;
+  /** Optional live "Synthesize Now" trigger checked at safe turn/batch boundaries. */
+  forceSynthesisSignal?: ForceSynthesisSignal;
+  /** Optional overrides for age-based incremental tool-output micro-pruning. */
+  microPrune?: MicroPruneConfig;
+  /** Optional per-call wire byte cap for shell/skill outputs (default 20 KiB, bounded 16–24 KiB). */
+  shellMaxWireBytes?: number;
+  /** Optional predicate identifying read-only `run_workspace_skill_script` invocations. */
+  isReadOnlySkillScript?: (input: Record<string, unknown>) => boolean;
+}
+
+export interface OpenAiRunnerResult extends RunnerResult {
+  readonly compactions?: CompactionRecord[];
+  readonly loopBreakerEvents?: LoopBreakerEvent[];
+}
+
+export type ToolAccessClass = "readonly_inspection" | "non_mutating_meta" | "mutating";
 
 /**
  * 流式 idle 超时缺省值：90 秒无任何 SSE chunk 判定 hang。
@@ -25,20 +117,52 @@ import { estimateTokens } from "./compact/token-counter.js";
 const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 90_000;
 const MAX_STREAM_RETRIES = 2;
 const DEFAULT_STREAM_RETRY_DELAY_MS = 800;
-const DEFAULT_MAX_COMPACTIONS = 6;
-const POST_COMPACT_REREAD_BREAK_COUNT = 6;
-const ACTIVE_DUP_BREAK_COUNT = 6;
+const DEFAULT_MAX_COMPACTIONS = 3;
+const DEFAULT_MICRO_PRUNE_KEEP_RECENT = 6;
+const DEFAULT_MICRO_PRUNE_MIN_BYTES = 2048;
+const DEFAULT_SHELL_WIRE_MAX_BYTES = 20_480;
 
-const READ_ONLY_INSPECTION_TOOLS = new Set<string>([
+const SHELL_TOOL_NAMES = new Set<string>([
+  "run_remote_bash",
+  "run_shell",
+  "shell_exec",
+]);
+
+export const READ_ONLY_INSPECTION_TOOLS = new Set<string>([
   "list_task_inputs",
   "read_task_input",
   "search_task_inputs",
   "read_workspace_file",
   "list_workspace_directory",
+  "list_workspace_files",
+  "get_workspace_state",
   "search_workspace_text",
   "inspect_workspace_git",
   "inspect_workspace_environment",
   "query_workspace_code_graph",
+  "code_graph_index_status",
+  "code_index_status",
+  "code_index_search_symbols",
+  "code_index_search_semantic",
+  "lsp_diagnostics",
+  "lsp_definition",
+  "lsp_references",
+  "lsp_hover",
+  "lsp_document_symbols",
+  "lsp_workspace_symbols",
+  "lsp_completion",
+  "lsp_signature_help",
+  "lsp_call_hierarchy",
+  "lsp_implementation",
+  "read_external_definition",
+  "load_workspace_skill",
+  "terminal_read",
+  "terminal_list",
+  "list_workspace_sessions",
+  "memory_search",
+  "memory_read",
+  "knowledge_search",
+  "knowledge_read",
   "search_git_history",
   "search_git_branch",
   "read_linked_conversation",
@@ -55,10 +179,23 @@ const READ_ONLY_INSPECTION_TOOLS = new Set<string>([
   "grep_search",
 ]);
 
-const NON_MUTATING_META_TOOLS = new Set<string>([
+export const NON_MUTATING_META_TOOLS = new Set<string>([
   "AskUserQuestion",
   "todo_write",
+  "inspect_agents",
+  "review_worktree_create",
+  "review_worktree_dispose",
+  "review_worktree_list",
 ]);
+
+export function isBuiltInReadOnlySkillScript(input: Record<string, unknown>): boolean {
+  const id = typeof input.id === "string" ? input.id.trim() : "";
+  const path = typeof input.path === "string" ? input.path.replace(/\\/g, "/").trim() : "";
+  if (id === "krepo-review" && /^scripts\/review_[a-zA-Z0-9_-]+\.py$/.test(path)) {
+    return true;
+  }
+  return false;
+}
 
 function stableSerializeValue(value: unknown, depth = 0): string {
   if (depth > 6 || value === null || typeof value !== "object") {
@@ -158,10 +295,106 @@ export function describeReadOnlyToolCall(name: string, input: Record<string, unk
       return [str(args.branch), str(args.query)].filter(Boolean).join(":") || "(branch)";
     case "inspect_workspace_environment":
       return "env";
+    case "lsp_diagnostics":
+    case "lsp_definition":
+    case "lsp_references":
+    case "lsp_hover":
+    case "lsp_document_symbols":
+    case "lsp_completion":
+    case "lsp_signature_help":
+    case "lsp_call_hierarchy":
+    case "lsp_implementation":
+    case "read_external_definition": {
+      const p = str(args.path);
+      const pos = typeof args.line === "number"
+        ? `:${args.line}${typeof args.column === "number" ? `:${args.column}` : ""}`
+        : "";
+      const dir = str(args.direction);
+      return [p ? `${p}${pos}` : "", dir].filter(Boolean).join(" ") || name;
+    }
+    case "lsp_workspace_symbols":
+    case "code_index_search_symbols":
+    case "code_index_search_semantic":
+    case "memory_search":
+    case "knowledge_search":
+      return compactSegment(str(args.query), 80) || name;
+    case "code_index_status":
+    case "code_graph_index_status":
+    case "get_workspace_state":
+    case "list_workspace_files":
+    case "list_workspace_sessions":
+    case "terminal_list":
+      return str(args.path) || name;
+    case "load_workspace_skill":
+      return str(args.id) || "skill";
+    case "terminal_read":
+      return [str(args.terminalId) || "default", typeof args.sinceByte === "number" ? `@${args.sinceByte}` : ""].filter(Boolean).join("");
+    case "run_remote_bash":
+    case "run_shell":
+    case "shell_exec": {
+      const rawCmd = str(args.command) || str(args.script);
+      if (!rawCmd) return name;
+      const cls = classifyAndCanonicalizeShellCommand(rawCmd);
+      return compactSegment(cls.canonicalCommand, 110);
+    }
+    case "run_workspace_skill_script": {
+      const id = str(args.id);
+      const p = str(args.path);
+      const argList = Array.isArray(args.args) ? args.args.filter((a): a is string => typeof a === "string").join(" ") : "";
+      return compactSegment([id && p ? `${id}/${p}` : (p || id), argList].filter(Boolean).join(" "), 110) || name;
+    }
     default: {
       const compact = stableSerializeValue(args);
       return compact === "{}" ? name : compact.slice(0, 120);
     }
+  }
+}
+
+function extractInspectionTargetKey(
+  name: string,
+  input: Record<string, unknown>,
+  shellClass?: ShellCommandClassification,
+): string {
+  const args: Record<string, unknown> = input && typeof input === "object" && !Array.isArray(input) ? input : {};
+  const str = (v: unknown) => (typeof v === "string" ? v.trim() : "");
+  if (shellClass) {
+    return shellClass.primaryTarget ?? shellClass.canonicalCommand.slice(0, 80);
+  }
+  switch (name) {
+    case "read_workspace_file":
+    case "read_open_file":
+    case "file_read":
+    case "read_external_definition":
+      return str(args.path) || str(args.filePath) || "(file)";
+    case "lsp_diagnostics":
+    case "lsp_definition":
+    case "lsp_references":
+    case "lsp_hover":
+    case "lsp_document_symbols":
+    case "lsp_completion":
+    case "lsp_signature_help":
+    case "lsp_call_hierarchy":
+    case "lsp_implementation":
+      return str(args.path) || name;
+    case "inspect_workspace_git": {
+      const action = str(args.action) || "git";
+      const target = str(args.path) || str(args.query) || str(args.commitId) || str(args.ref) || `${str(args.base)}..${str(args.target)}`;
+      return target && target !== ".." ? `${action}:${target}` : action;
+    }
+    case "search_workspace_text":
+    case "grep_search": {
+      const q = str(args.query) || str(args.pattern);
+      const p = str(args.path);
+      return p ? `${q}@${p}` : (q || name);
+    }
+    case "run_workspace_skill_script": {
+      const id = str(args.id);
+      const p = str(args.path);
+      const rawArgs = Array.isArray(args.args) ? args.args.filter((a): a is string => typeof a === "string") : [];
+      return `${id}/${p}:${rawArgs.join(" ")}`.slice(0, 140);
+    }
+    default:
+      return describeReadOnlyToolCall(name, args);
   }
 }
 
@@ -184,15 +417,33 @@ function extractInitialUserGoal(messages: readonly RunnerMessage[]): string {
   return "";
 }
 
+export interface ReadEvidenceEntry {
+  name: string;
+  label: string;
+  canonicalTarget?: string;
+  exitCode?: number | null;
+  lineCount?: number;
+  byteCount?: number;
+  keySummary?: string;
+  count: number;
+  compactedBefore?: boolean;
+}
+
 function buildReadEvidenceLedger(
-  entries: ReadonlyMap<string, { name: string; label: string; count: number }>,
+  entries: ReadonlyMap<string, ReadEvidenceEntry>,
   maxBytes: number,
 ): string {
   if (entries.size === 0 || maxBytes < 256) return "";
   const grouped = new Map<string, string[]>();
   for (const item of entries.values()) {
     const list = grouped.get(item.name) ?? [];
-    list.push(item.count > 1 ? `${item.label} (×${item.count})` : item.label);
+    const metaParts: string[] = [];
+    if (typeof item.lineCount === "number" && item.lineCount > 0) metaParts.push(`${item.lineCount}L`);
+    if (typeof item.byteCount === "number" && item.byteCount > 0) metaParts.push(`${item.byteCount}B`);
+    if (typeof item.exitCode === "number" && item.exitCode !== 0) metaParts.push(`exit=${item.exitCode}`);
+    const metaSuffix = metaParts.length ? ` [${metaParts.join(",")}]` : "";
+    const countSuffix = item.count > 1 ? ` (×${item.count})` : "";
+    list.push(`${item.label}${metaSuffix}${countSuffix}`);
     grouped.set(item.name, list);
   }
   const lines: string[] = [
@@ -205,7 +456,7 @@ function buildReadEvidenceLedger(
     const suffix = dedup.length > shown.length ? ` ...（共 ${dedup.length} 项）` : "";
     lines.push(`- ${toolName} (${dedup.length}): ${shown.join(", ")}${suffix}`);
   }
-  lines.push("请勿重新调用 list_task_inputs / inspect_workspace_git(snapshot) 或从头重读上述已查文件；仅在需要补查未读新文件或摘要中缺失的特定行段时再调用工具，否则请直接基于已有证据汇总输出最终结论。");
+  lines.push("请勿重新调用 list_task_inputs / inspect_workspace_git(snapshot) 或从头重读上述已查文件与命令；仅在需要补查未读新文件或摘要中缺失的特定行段时再调用工具，否则请直接基于已有证据汇总输出最终结论。");
   const full = lines.join("\n");
   return Buffer.byteLength(full, "utf8") <= maxBytes ? full : truncateTextHeadTail(full, maxBytes);
 }
@@ -381,6 +632,119 @@ function truncateTextHeadTail(text: string, maxBytes: number): string {
   return `${text.slice(0, hLo)}${marker}${tLo > 0 ? text.slice(text.length - tLo) : ""}`;
 }
 
+function countLines(text: string): number {
+  if (!text) return 0;
+  let count = 1;
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 10) count++;
+  }
+  return count;
+}
+
+function truncateLinesHeadTail(
+  text: string,
+  maxBytes: number,
+): { text: string; truncated: boolean; totalBytes: number; totalLines: number } {
+  const totalBytes = Buffer.byteLength(text, "utf8");
+  const totalLines = countLines(text);
+  if (totalBytes <= maxBytes) {
+    return { text, truncated: false, totalBytes, totalLines };
+  }
+  const lines = text.split(/\r?\n/);
+  if (lines.length <= 2) {
+    return { text: truncateTextHeadTail(text, maxBytes), truncated: true, totalBytes, totalLines };
+  }
+  const markerReserve = 96;
+  const usable = Math.max(256, maxBytes - markerReserve);
+  const headBudget = Math.floor(usable * 0.65);
+  const tailBudget = usable - headBudget;
+
+  const headLines: string[] = [];
+  let headBytes = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    const bytes = Buffer.byteLength(line, "utf8") + (headLines.length > 0 ? 1 : 0);
+    if (headLines.length > 0 && headBytes + bytes > headBudget) break;
+    if (headLines.length === 0 && bytes > headBudget) {
+      headLines.push(truncateTextHeadTail(line, headBudget));
+      headBytes = Buffer.byteLength(headLines[0]!, "utf8");
+      break;
+    }
+    headLines.push(line);
+    headBytes += bytes;
+  }
+
+  const tailLines: string[] = [];
+  let tailBytes = 0;
+  const minTailIdx = headLines.length;
+  for (let i = lines.length - 1; i >= minTailIdx; i--) {
+    const line = lines[i]!;
+    const bytes = Buffer.byteLength(line, "utf8") + (tailLines.length > 0 ? 1 : 0);
+    if (tailLines.length > 0 && tailBytes + bytes > tailBudget) break;
+    if (tailLines.length === 0 && bytes > tailBudget) {
+      tailLines.unshift(truncateTextHeadTail(line, tailBudget));
+      tailBytes = Buffer.byteLength(tailLines[0]!, "utf8");
+      break;
+    }
+    tailLines.unshift(line);
+    tailBytes += bytes;
+  }
+
+  const omittedLines = Math.max(0, lines.length - headLines.length - tailLines.length);
+  const omittedBytes = Math.max(0, totalBytes - headBytes - tailBytes);
+  const marker = `\n…[已省略 ${omittedLines} 行 / ${omittedBytes} 字节]…\n`;
+  const combined = `${headLines.join("\n")}${marker}${tailLines.join("\n")}`;
+  return {
+    text: Buffer.byteLength(combined, "utf8") <= maxBytes ? combined : truncateTextHeadTail(combined, maxBytes),
+    truncated: true,
+    totalBytes,
+    totalLines,
+  };
+}
+
+export function formatShellToolResultForWire(payload: unknown, maxBytes = DEFAULT_SHELL_WIRE_MAX_BYTES): string {
+  const sanitized = sanitizeToolPayloadForWire(payload);
+  const serialized = JSON.stringify(sanitized);
+  if (serialized === undefined) return "null";
+  if (Buffer.byteLength(serialized, "utf8") <= maxBytes) return serialized;
+
+  if (sanitized && typeof sanitized === "object" && !Array.isArray(sanitized)) {
+    const rec = sanitized as Record<string, unknown>;
+    const hasStdout = typeof rec.stdout === "string";
+    const hasStderr = typeof rec.stderr === "string";
+    const hasOutput = typeof rec.output === "string";
+    if (hasStdout || hasStderr || hasOutput) {
+      const stdoutRaw = hasStdout ? (rec.stdout as string) : "";
+      const stderrRaw = hasStderr ? (rec.stderr as string) : "";
+      const outputRaw = hasOutput ? (rec.output as string) : "";
+      const totalBytes = hasOutput
+        ? Buffer.byteLength(outputRaw, "utf8")
+        : Buffer.byteLength(stdoutRaw, "utf8") + Buffer.byteLength(stderrRaw, "utf8");
+      const totalLines = hasOutput
+        ? countLines(outputRaw)
+        : countLines(stdoutRaw) + countLines(stderrRaw);
+      // Reserve overhead for JSON keys, escaping, exitCode, note, etc.
+      const streamBudget = Math.max(1024, Math.floor((maxBytes - 512) * 0.85));
+      const shaped: Record<string, unknown> = { ...rec };
+      if (hasOutput) {
+        const res = truncateLinesHeadTail(outputRaw, streamBudget);
+        shaped.output = res.text;
+      } else {
+        const stderrBudget = stderrRaw.length > 0 ? Math.min(Math.floor(streamBudget * 0.25), Buffer.byteLength(stderrRaw, "utf8")) : 0;
+        const stdoutBudget = Math.max(512, streamBudget - stderrBudget);
+        if (hasStdout) shaped.stdout = truncateLinesHeadTail(stdoutRaw, stdoutBudget).text;
+        if (hasStderr) shaped.stderr = stderrBudget > 0 ? truncateLinesHeadTail(stderrRaw, stderrBudget).text : "";
+      }
+      shaped.truncated = true;
+      shaped.totalBytes = totalBytes;
+      shaped.totalLines = totalLines;
+      shaped.note = "Shell/脚本输出超出单条上下文上限，已保留头尾关键行；如需细节请缩小范围或分片读取。";
+      return formatToolResultForWire(shaped, maxBytes);
+    }
+  }
+  return formatToolResultForWire(sanitized, maxBytes);
+}
+
 export function formatToolResultForWire(payload: unknown, maxBytes?: number): string {
   const sanitized = sanitizeToolPayloadForWire(payload);
   const serialized = JSON.stringify(sanitized);
@@ -403,7 +767,22 @@ function formatMessageForSummary(message: Record<string, unknown>): string {
   const parts: string[] = [header];
   if (Array.isArray(message.tool_calls) && message.tool_calls.length) {
     const calls = (message.tool_calls as Array<{ function?: { name?: string; arguments?: string } }>)
-      .map(c => `${c.function?.name ?? "tool"}(${stripInlineBase64Text(String(c.function?.arguments ?? ""))})`);
+      .map(c => {
+        const fnName = c.function?.name ?? "tool";
+        let rawArgs = stripInlineBase64Text(String(c.function?.arguments ?? ""));
+        if (SHELL_TOOL_NAMES.has(fnName)) {
+          try {
+            const parsed = JSON.parse(rawArgs) as Record<string, unknown>;
+            if (parsed && typeof parsed.command === "string") {
+              const cls = classifyAndCanonicalizeShellCommand(parsed.command);
+              if (cls.strippedNoopPrefixes > 0) {
+                rawArgs = JSON.stringify({ ...parsed, command: cls.canonicalCommand });
+              }
+            }
+          } catch { /* ignore malformed json */ }
+        }
+        return `${fnName}(${rawArgs})`;
+      });
     parts.push(`tool_calls: ${calls.join("; ")}`);
   }
   const content = message.content;
@@ -540,7 +919,7 @@ export class OpenAiRunner implements AgentRunner {
     );
   }
 
-  async run(opts: RunOptions): Promise<RunnerResult> {
+  async run(opts: OpenAiRunOptions): Promise<OpenAiRunnerResult> {
     const { system, messages, tools, callbacks, maxRounds, signal, compactor } = opts;
 
     /**
@@ -632,9 +1011,103 @@ export class OpenAiRunner implements AgentRunner {
     let newUniqueReadsSinceCompact = 0;
     let activeDupCount = 0;
     const pinnedUserGoal = extractInitialUserGoal(compactedMessages);
-    const readLedger = new Map<string, { name: string; label: string; count: number }>();
-    const activeWindowReadKeys = new Map<string, { toolCallId: string; count: number }>();
+    const readLedger = new Map<string, ReadEvidenceEntry>();
+    const activeWindowReadKeys = new Map<string, { toolCallId: string; count: number; summary?: string }>();
     const preCompactReadKeys = new Set<string>();
+    const loopBreaker = new UniversalLoopBreaker(opts.loopBreaker);
+    const compactionRecords: CompactionRecord[] = [];
+    const onLoopBreaker = typeof (callbacks as Record<string, unknown>).onLoopBreaker === "function"
+      ? ((callbacks as Record<string, unknown>).onLoopBreaker as (event: LoopBreakerEvent) => void)
+      : undefined;
+    const onCompactionRecord = typeof (callbacks as Record<string, unknown>).onCompactionRecord === "function"
+      ? ((callbacks as Record<string, unknown>).onCompactionRecord as (record: CompactionRecord) => void)
+      : undefined;
+
+    // Configurable soft/hard step, tool-call, and compaction budgets
+    const budgetPolicy = opts.budgetPolicy;
+    const forceSynthesisOnHardLimit = budgetPolicy?.forceSynthesisOnHardLimit !== false;
+    const maxLiveRefills = Math.max(0, budgetPolicy?.maxLiveRefills ?? 2);
+    const refillRounds = Math.max(1, budgetPolicy?.refillRounds ?? 30);
+    const refillToolCalls = Math.max(1, budgetPolicy?.refillToolCalls ?? 60);
+    let liveRefillsUsed = 0;
+    let effectiveHardRounds = budgetPolicy?.hardRounds !== undefined
+      ? Math.min(maxRounds, Math.max(1, budgetPolicy.hardRounds))
+      : maxRounds;
+    let effectiveSoftRounds = budgetPolicy?.softRounds;
+    let effectiveHardToolCalls = budgetPolicy?.hardToolCalls;
+    let effectiveSoftToolCalls = budgetPolicy?.softToolCalls;
+    let effectiveMaxCompactions =
+      budgetPolicy?.maxCompactions
+      ?? opts.contextControl?.maxCompactions
+      ?? DEFAULT_MAX_COMPACTIONS;
+    let waveRounds = 0;
+    let waveToolCalls = 0;
+    let softBudgetWarned = false;
+    let synthesisGraceRemaining = 0;
+    let lastConsumedForceVersion = -1;
+
+    // Age-based incremental tool-output micro-pruning metadata
+    const keepFullToolResults = Math.max(1, opts.microPrune?.keepRecentToolResults ?? DEFAULT_MICRO_PRUNE_KEEP_RECENT);
+    const microPruneMinBytes = Math.max(256, opts.microPrune?.minBytesToPrune ?? DEFAULT_MICRO_PRUNE_MIN_BYTES);
+    const toolWireMeta = new Map<string, {
+      toolName: string;
+      targetLabel: string;
+      exitCode?: number | null;
+      lineCount: number;
+      byteCount: number;
+      sha256Short: string;
+      headPreview: string;
+    }>();
+    const prunedToolIds = new Set<string>();
+
+    const pruneAgedToolOutputs = (): void => {
+      const toolIndices: number[] = [];
+      for (let i = 1; i < working.length; i++) {
+        if (working[i]?.role === "tool") toolIndices.push(i);
+      }
+      if (toolIndices.length <= keepFullToolResults) return;
+      const pruneCount = toolIndices.length - keepFullToolResults;
+      for (let k = 0; k < pruneCount; k++) {
+        const msg = working[toolIndices[k]!] as OpenAI.ChatCompletionToolMessageParam;
+        if (typeof msg.content !== "string") continue;
+        const callId = msg.tool_call_id;
+        if (prunedToolIds.has(callId)) continue;
+        const curBytes = Buffer.byteLength(msg.content, "utf8");
+        if (curBytes <= microPruneMinBytes) continue;
+        const meta = toolWireMeta.get(callId);
+        const stub = JSON.stringify({
+          _pruned: true,
+          tool_call_id: callId,
+          tool: meta?.toolName ?? "tool",
+          target: meta?.targetLabel ?? callId,
+          ...(meta?.exitCode !== undefined ? { exitCode: meta.exitCode } : {}),
+          lines: meta?.lineCount ?? countLines(msg.content),
+          bytes: meta?.byteCount ?? curBytes,
+          sha256: meta?.sha256Short ?? createHash("sha256").update(msg.content).digest("hex").slice(0, 12),
+          head: meta?.headPreview ?? msg.content.replace(/\s+/g, " ").slice(0, 160),
+          note: "早期工具输出已按轮龄微裁剪以节省上下文；结论已在后续分析中保留，避免无故重复执行相同查询。",
+        });
+        msg.content = stub;
+        prunedToolIds.add(callId);
+      }
+    };
+
+    const consumeForceSynthesisSignal = (): boolean => {
+      const sig = opts.forceSynthesisSignal;
+      if (!sig?.requested) return false;
+      const sigVersion = sig.version ?? 1;
+      if (sigVersion === lastConsumedForceVersion) return false;
+      lastConsumedForceVersion = sigVersion;
+      if (!forceFinalSynthesis) {
+        forceFinalSynthesis = true;
+        working.push({
+          role: "user",
+          content: `[系统强制收敛指令] 已收到立即汇总结论指令（${sig.reason ?? "user_requested"}）。下一轮将不再提供工具调用，请立即基于当前已获取的全部精确证据输出完整、准确的最终结论；对尚未核实的部分如实标明边界即可。`,
+        });
+      }
+      return true;
+    };
+
     let totalPromptTokens = 0;
     let totalCompletionTokens = 0;
     let totalCachedTokens = 0;
@@ -644,7 +1117,11 @@ export class OpenAiRunner implements AgentRunner {
 
     callbacks.onThinking?.("...");
 
-    for (let round = 0; round < maxRounds; round++) {
+    for (let round = 0; round < effectiveHardRounds || synthesisGraceRemaining > 0; round++) {
+      if (round >= effectiveHardRounds) {
+        synthesisGraceRemaining--;
+        forceFinalSynthesis = true;
+      }
       if (signal?.aborted) break;
       const live = opts.liveMessages;
       const reserved = live ? await live.reserve() : [];
@@ -654,10 +1131,52 @@ export class OpenAiRunner implements AgentRunner {
       if (signal?.aborted) break;
       if (reserved.length > 0) {
         for (const message of reserved) working.push({ role: "user", content: message.text });
-        // New user steering re-opens tool usage and resets loop counters.
+        // New user steering re-opens tool usage and resets loop & wave counters (bounded refills).
         forceFinalSynthesis = false;
+        synthesisGraceRemaining = 0;
         repeatedPostCompactReads = 0;
         activeDupCount = 0;
+        softBudgetWarned = false;
+        loopBreaker.resetOnUserSteering();
+        if (budgetPolicy && liveRefillsUsed < maxLiveRefills) {
+          liveRefillsUsed++;
+          waveRounds = 0;
+          waveToolCalls = 0;
+          if (budgetPolicy.hardRounds !== undefined) {
+            effectiveHardRounds = Math.max(effectiveHardRounds, round + refillRounds);
+          }
+          if (budgetPolicy.softRounds !== undefined) {
+            effectiveSoftRounds = Math.min(budgetPolicy.softRounds, Math.max(1, Math.floor(refillRounds * 0.6)));
+          }
+          if (budgetPolicy.hardToolCalls !== undefined) {
+            effectiveHardToolCalls = refillToolCalls;
+          }
+          if (budgetPolicy.softToolCalls !== undefined) {
+            effectiveSoftToolCalls = Math.min(budgetPolicy.softToolCalls, Math.max(1, Math.floor(refillToolCalls * 0.6)));
+          }
+          if (compactionCount >= effectiveMaxCompactions) {
+            effectiveMaxCompactions = compactionCount + 1;
+          }
+        }
+      }
+
+      consumeForceSynthesisSignal();
+      pruneAgedToolOutputs();
+
+      if (
+        !softBudgetWarned
+        && !forceFinalSynthesis
+        && (
+          (effectiveSoftToolCalls !== undefined && waveToolCalls >= effectiveSoftToolCalls)
+          || (effectiveSoftRounds !== undefined && waveRounds >= effectiveSoftRounds)
+        )
+      ) {
+        softBudgetWarned = true;
+        // Append trailing non-system advisory so working[0] (system prompt) stays byte-for-byte frozen for Prompt Cache.
+        working.push({
+          role: "user",
+          content: `<budget_advisory level="warn">\n本轮已完成 ${waveToolCalls} 次工具调用 / ${waveRounds} 轮迭代，接近软预算阈值。请勿重复扫描已查文件，优先按 todo_write 收口关键缺口或将独立子模块委派给有界子角色，并尽快整理输出最终结论。\n</budget_advisory>`,
+        });
       }
 
       // Recalculate against the actual wire messages and tool definitions after
@@ -702,7 +1221,20 @@ export class OpenAiRunner implements AgentRunner {
           const decision = await opts.askUser.ask([{ header: "上下文空间", question: "上下文接近模型上限，是否压缩历史后继续？", options: [{ label: "继续压缩", description: "保留原始记录，压缩工作上下文后继续" }, { label: "停止", description: "停止当前运行" }] }], { signal });
           if (signal?.aborted || decision.status !== "answered" || decision.answers[0]?.[0] !== "继续压缩") throw new LlmProviderError("用户未同意上下文压缩，运行已停止。", { provider: this.modelInfo.providerId, rawMessage: "context_compression_declined" });
           const workingWithoutSystem = working.slice(1) as unknown as Record<string, unknown>[];
-          const boundary = selectCompactionBoundary(workingWithoutSystem, { keepRecentToolBatches: 1 })
+          const shouldDropTail = (tail: readonly Record<string, unknown>[]): boolean => {
+            const tailIds = collectTailToolCallIds(tail);
+            if (tailIds.size === 0) return false;
+            for (const id of tailIds) {
+              if (loopBreaker.isToolCallPoisoned(id)) return true;
+            }
+            // Also drop if every tool result in tail is a deduplication stub
+            const toolMsgs = tail.filter(m => m.role === "tool");
+            if (toolMsgs.length > 0 && toolMsgs.every(m => typeof m.content === "string" && m.content.includes('"_deduplicated":true'))) {
+              return true;
+            }
+            return false;
+          };
+          const boundary = selectCompactionBoundary(workingWithoutSystem, { keepRecentToolBatches: 1, shouldDropTail })
             ?? selectCompactionBoundary(workingWithoutSystem);
           if (!boundary) throw new LlmProviderError("无法安全压缩当前历史：没有完整的可压缩历史。", { provider: this.modelInfo.providerId, rawMessage: "context_compression_unsafe" });
           const isMidTurnCompaction = boundary.tail.length === 0 || boundary.tail[0]?.role !== "user";
@@ -901,10 +1433,10 @@ export class OpenAiRunner implements AgentRunner {
           callbacks.onCompact?.({ type: "start", beforeTokens: budget.totalTokens });
           let summary = await summarizeEntries(prefixEntries, "");
 
-          const maxCompactions = opts.contextControl.maxCompactions ?? DEFAULT_MAX_COMPACTIONS;
+          const maxCompactions = effectiveMaxCompactions;
           const nextCompactionCount = compactionCount + 1;
           const wasUnproductiveWave = compactionCount >= 1
-            && repeatedPostCompactReads >= 4
+            && repeatedPostCompactReads >= loopBreaker.config.postCompactBreakThreshold
             && repeatedPostCompactReads >= newUniqueReadsSinceCompact;
           const willForceSynthesis = forceFinalSynthesis
             || nextCompactionCount >= maxCompactions
@@ -986,10 +1518,32 @@ export class OpenAiRunner implements AgentRunner {
               activeWindowReadKeys.delete(key);
             }
           }
+          for (const entry of readLedger.values()) {
+            entry.compactedBefore = true;
+          }
           repeatedPostCompactReads = 0;
           newUniqueReadsSinceCompact = 0;
           activeDupCount = 0;
-          callbacks.onCompact?.({ type: "done", beforeTokens: budget.totalTokens, afterTokens: after.totalTokens, segmentsCompacted });
+          const compactionReason = willForceSynthesis
+            ? (wasUnproductiveWave ? "unproductive_reread_wave" : "max_compactions_reached")
+            : "context_threshold";
+          const record: CompactionRecord = {
+            timestamp: new Date().toISOString(),
+            atToolIndex: recorded.length,
+            beforeTokens: budget.totalTokens,
+            afterTokens: after.totalTokens,
+            segmentsCompacted,
+            reason: compactionReason,
+          };
+          compactionRecords.push(record);
+          onCompactionRecord?.(record);
+          callbacks.onCompact?.({
+            type: "done",
+            beforeTokens: budget.totalTokens,
+            afterTokens: after.totalTokens,
+            segmentsCompacted,
+            reason: compactionReason,
+          });
           budget = after;
           callbacks.onBudget?.({ ...budget, calibrationFactor });
         }
@@ -1326,8 +1880,11 @@ export class OpenAiRunner implements AgentRunner {
           callbacks.onToken(giveUpNotice);
         }
         if (live && !outputLimited && !await live.closeIfIdle()) {
-          if (round + 1 >= maxRounds) break;
+          if (round + 1 >= effectiveHardRounds && (!budgetPolicy || liveRefillsUsed >= maxLiveRefills)) break;
           working.push({ role: "assistant", content: roundText || null, ...(this.modelInfo?.preserveReasoning ? { reasoning_content: roundReasoning } : {}) } as OpenAI.ChatCompletionAssistantMessageParam);
+          if (round + 1 >= effectiveHardRounds) {
+            synthesisGraceRemaining = Math.max(synthesisGraceRemaining, 1);
+          }
           continue;
         }
         completed = true;
@@ -1360,9 +1917,39 @@ export class OpenAiRunner implements AgentRunner {
         callbacks.onToolCall(call.name, input, call.id);
 
         const tool = toolMap.get(call.name);
-        const isReadOnlyInspection = READ_ONLY_INSPECTION_TOOLS.has(call.name);
-        const readKey = isReadOnlyInspection ? `${call.name}::${stableSerializeValue(input)}` : null;
+        const isShellTool = SHELL_TOOL_NAMES.has(call.name);
+        const rawShellCommand = isShellTool
+          ? (typeof input.command === "string" ? input.command : typeof input.script === "string" ? input.script : "")
+          : undefined;
+        const shellClass = isShellTool ? classifyAndCanonicalizeShellCommand(rawShellCommand ?? "") : undefined;
+        const isReadOnlySkill = call.name === "run_workspace_skill_script"
+          && (opts.isReadOnlySkillScript?.(input) ?? isBuiltInReadOnlySkillScript(input));
+
+        let accessClass: ToolAccessClass;
+        if (isShellTool) {
+          accessClass = shellClass?.isReadOnly ? "readonly_inspection" : "mutating";
+        } else if (call.name === "run_workspace_skill_script") {
+          accessClass = isReadOnlySkill ? "readonly_inspection" : "mutating";
+        } else if (READ_ONLY_INSPECTION_TOOLS.has(call.name)) {
+          accessClass = "readonly_inspection";
+        } else if (NON_MUTATING_META_TOOLS.has(call.name)) {
+          accessClass = "non_mutating_meta";
+        } else {
+          accessClass = "mutating";
+        }
+
+        const isReadOnlyInspection = accessClass === "readonly_inspection";
+        const canonicalKey = isShellTool
+          ? `shell::${shellClass!.canonicalCommand}`
+          : `${call.name}::${stableSerializeValue(input)}`;
+        const readKey = isReadOnlyInspection ? canonicalKey : null;
+        const targetKey = extractInspectionTargetKey(call.name, input, shellClass);
+        const callLabel = isShellTool
+          ? (shellClass!.canonicalCommand.slice(0, 120) || call.name)
+          : describeReadOnlyToolCall(call.name, input);
+
         let isActiveWindowDup = false;
+        let activeDupHitCount = 0;
         let result: ToolResult;
         if (!tool) {
           result = { success: false, data: null, error: "Tool '" + call.name + "' not found" };
@@ -1370,12 +1957,15 @@ export class OpenAiRunner implements AgentRunner {
           isActiveWindowDup = true;
           const meta = activeWindowReadKeys.get(readKey)!;
           meta.count++;
+          activeDupHitCount = meta.count;
           activeDupCount++;
           result = {
             success: true,
             data: {
               _deduplicated: true,
               tool: call.name,
+              priorToolCallId: meta.toolCallId,
+              ...(meta.summary ? { summary: meta.summary } : {}),
               note: "该只读查询的完整结果已保留在当前上下文前文中（期间工作区未发生写操作），无需重复占用上下文；请直接参考前文结果继续分析或输出结论。",
             },
           };
@@ -1454,9 +2044,29 @@ export class OpenAiRunner implements AgentRunner {
         recorded.push({ toolUseId: call.id, name: call.name, params: input, result: recordedResult });
         callbacks.onToolResult(call.name, recordedResult, call.id);
 
+        const atToolIndex = recorded.length;
         let isPostCompactRepeat = false;
-        if (!isReadOnlyInspection && !NON_MUTATING_META_TOOLS.has(call.name)) {
-          // A mutating/command tool ran: reset read-only tracking so post-edit verification reads are unrestricted.
+        const resultDataObj = result.data && typeof result.data === "object" && !Array.isArray(result.data)
+          ? (result.data as Record<string, unknown>)
+          : undefined;
+        const exitCode = resultDataObj && (typeof resultDataObj.exitCode === "number" || resultDataObj.exitCode === null)
+          ? (resultDataObj.exitCode as number | null)
+          : undefined;
+        const rawTextSample = resultDataObj
+          ? (typeof resultDataObj.stdout === "string"
+              ? resultDataObj.stdout + (typeof resultDataObj.stderr === "string" && resultDataObj.stderr ? `\n${resultDataObj.stderr}` : "")
+              : typeof resultDataObj.output === "string"
+                ? resultDataObj.output
+                : typeof resultDataObj.text === "string"
+                  ? resultDataObj.text
+                  : JSON.stringify(result.data) ?? "")
+          : (typeof result.data === "string" ? result.data : JSON.stringify(result.data) ?? "");
+        const resultLineCount = countLines(rawTextSample);
+        const resultByteCount = Buffer.byteLength(rawTextSample, "utf8");
+        const compactSummary = `${resultLineCount}L/${resultByteCount}B${exitCode !== undefined && exitCode !== 0 ? ` exit=${exitCode}` : ""}`;
+
+        if (accessClass === "mutating") {
+          // Only genuinely mutating tools invalidate read-only caches; NEVER wipe the universal loop breaker.
           activeWindowReadKeys.clear();
           preCompactReadKeys.clear();
           readLedger.clear();
@@ -1467,10 +2077,16 @@ export class OpenAiRunner implements AgentRunner {
           const prevLedger = readLedger.get(readKey);
           readLedger.set(readKey, {
             name: call.name,
-            label: prevLedger?.label ?? describeReadOnlyToolCall(call.name, input),
+            label: prevLedger?.label ?? callLabel,
+            canonicalTarget: targetKey,
+            ...(exitCode !== undefined ? { exitCode } : {}),
+            lineCount: resultLineCount,
+            byteCount: resultByteCount,
+            keySummary: rawTextSample.replace(/\s+/g, " ").trim().slice(0, 120),
             count: (prevLedger?.count ?? 0) + 1,
+            ...(prevLedger?.compactedBefore ? { compactedBefore: true } : {}),
           });
-          activeWindowReadKeys.set(readKey, { toolCallId: call.id, count: 1 });
+          activeWindowReadKeys.set(readKey, { toolCallId: call.id, count: 1, summary: compactSummary });
           if (compactionCount > 0) {
             if (preCompactReadKeys.has(readKey)) {
               isPostCompactRepeat = true;
@@ -1481,36 +2097,113 @@ export class OpenAiRunner implements AgentRunner {
           }
         }
 
+        const callLoopOutcome = loopBreaker.recordCall({
+          atToolIndex,
+          toolCallId: call.id,
+          toolName: call.name,
+          canonicalKey,
+          targetKey,
+          isReadOnly: isReadOnlyInspection,
+          isNonMutatingMeta: accessClass === "non_mutating_meta",
+          isShell: isShellTool,
+          ...(rawShellCommand !== undefined ? { rawShellCommand } : {}),
+          strippedNoopPrefixes: shellClass?.strippedNoopPrefixes ?? 0,
+          wasActiveDup: isActiveWindowDup,
+          activeDupHitCount,
+          wasPostCompactRepeat: isPostCompactRepeat,
+        });
+        for (const ev of callLoopOutcome.events) onLoopBreaker?.(ev);
+
         const maxToolBytes = opts.contextControl && this.modelInfo
           ? Math.min(64_000, Math.max(8_000, Math.floor(this.modelInfo.contextWindowTokens * 0.35)))
           : 64_000;
         let wirePayload: unknown = result.success ? result.data : { error: result.error };
+        const warnings: string[] = [];
         if (isPostCompactRepeat && repeatedPostCompactReads >= 2 && result.success) {
-          const repeatWarning = `注意：该只读查询在压缩前已核验过（本轮压缩后已重复读取 ${repeatedPostCompactReads} 次）。请勿从头重读已查文件，仅补充缺失细节或直接基于已有证据输出最终结论。`;
-          wirePayload = wirePayload && typeof wirePayload === "object" && !Array.isArray(wirePayload)
-            ? { ...(wirePayload as Record<string, unknown>), _repeatWarning: repeatWarning }
-            : { value: wirePayload, _repeatWarning: repeatWarning };
+          warnings.push(`注意：该只读查询在压缩前已核验过（本轮压缩后已重复读取 ${repeatedPostCompactReads} 次）。请勿从头重读已查文件，仅补充缺失细节或直接基于已有证据输出最终结论。`);
         }
+        if (callLoopOutcome.warning) {
+          warnings.push(callLoopOutcome.warning);
+        }
+        if (warnings.length > 0) {
+          const combinedWarn = warnings.join(" ");
+          wirePayload = wirePayload && typeof wirePayload === "object" && !Array.isArray(wirePayload)
+            ? { ...(wirePayload as Record<string, unknown>), _repeatWarning: combinedWarn, ...(callLoopOutcome.warning ? { _loopWarning: callLoopOutcome.warning } : {}) }
+            : { value: wirePayload, _repeatWarning: combinedWarn, ...(callLoopOutcome.warning ? { _loopWarning: callLoopOutcome.warning } : {}) };
+        }
+        const wireContent = isShellTool
+          ? formatShellToolResultForWire(wirePayload, Math.min(opts.shellMaxWireBytes ?? DEFAULT_SHELL_WIRE_MAX_BYTES, maxToolBytes))
+          : call.name === "run_workspace_skill_script"
+            ? formatShellToolResultForWire(wirePayload, maxToolBytes)
+            : formatToolResultForWire(wirePayload, maxToolBytes);
+
+        toolWireMeta.set(call.id, {
+          toolName: call.name,
+          targetLabel: callLabel,
+          ...(exitCode !== undefined ? { exitCode } : {}),
+          lineCount: resultLineCount,
+          byteCount: Buffer.byteLength(wireContent, "utf8"),
+          sha256Short: createHash("sha256").update(wireContent).digest("hex").slice(0, 12),
+          headPreview: rawTextSample.replace(/\s+/g, " ").trim().slice(0, 160),
+        });
         working.push({
           role: "tool",
           tool_call_id: call.id,
-          content: formatToolResultForWire(wirePayload, maxToolBytes),
+          content: wireContent,
         });
       }
 
-      if (
-        !signal?.aborted
-        && !forceFinalSynthesis
-        && (
-          (compactionCount > 0 && repeatedPostCompactReads >= POST_COMPACT_REREAD_BREAK_COUNT && repeatedPostCompactReads >= newUniqueReadsSinceCompact * 2)
-          || activeDupCount >= ACTIVE_DUP_BREAK_COUNT
-        )
-      ) {
-        forceFinalSynthesis = true;
-        working.push({
-          role: "user",
-          content: `[系统强制收敛指令] 检测到连续重复调用本轮已核验过的只读查询（压缩后重复 ${repeatedPostCompactReads} 次，同窗重复 ${activeDupCount} 次），已触发防死循环保护。下一轮将不再提供工具调用，请立即基于 [历史工作摘要] 与当前已获取的全部精确证据整理并输出最终完整结论；若有未核实边界请如实注明。`,
+      waveRounds++;
+      waveToolCalls += toolCalls.length;
+
+      // Check user-requested "Synthesize Now" immediately after batch completion
+      if (!signal?.aborted) {
+        const triggeredBySignal = consumeForceSynthesisSignal();
+        if (triggeredBySignal && round + 1 >= effectiveHardRounds) {
+          synthesisGraceRemaining = Math.max(synthesisGraceRemaining, 1);
+        }
+      }
+
+      if (!signal?.aborted && !forceFinalSynthesis) {
+        const batchDecision = loopBreaker.evaluateBatch({
+          atToolIndex: recorded.length,
+          compactionCount,
+          repeatedPostCompactReads,
+          newUniqueReadsSinceCompact,
+          activeDupCount,
+          batchToolCallIds: batchIds,
         });
+        for (const ev of batchDecision.events) onLoopBreaker?.(ev);
+        if (batchDecision.shouldForceSynthesis) {
+          forceFinalSynthesis = true;
+          if (round + 1 >= effectiveHardRounds && forceSynthesisOnHardLimit) {
+            synthesisGraceRemaining = Math.max(synthesisGraceRemaining, 1);
+          }
+          working.push({
+            role: "user",
+            content: `[系统强制收敛指令] 检测到重复或刷屏循环（${batchDecision.reason}），已触发防死循环保护。下一轮将不再提供工具调用，请立即基于 [历史工作摘要] 与当前已获取的全部精确证据整理并输出最终完整结论；若有未核实边界请如实注明。`,
+          });
+        } else if (batchDecision.steeringWarning) {
+          working.push({
+            role: "user",
+            content: batchDecision.steeringWarning,
+          });
+        }
+      }
+
+      if (!signal?.aborted && !forceFinalSynthesis && forceSynthesisOnHardLimit && recorded.length > 0) {
+        const hitHardTools = effectiveHardToolCalls !== undefined && waveToolCalls >= effectiveHardToolCalls;
+        const hitHardRounds = budgetPolicy?.hardRounds !== undefined && (round + 1 >= effectiveHardRounds);
+        if (hitHardTools || hitHardRounds) {
+          forceFinalSynthesis = true;
+          if (round + 1 >= effectiveHardRounds) {
+            synthesisGraceRemaining = Math.max(synthesisGraceRemaining, 1);
+          }
+          working.push({
+            role: "user",
+            content: `[系统强制收敛指令] 本轮已达到步数/工具预算上限（已执行 ${recorded.length} 次工具调用 / ${round + 1} 轮）。下一轮将不再提供工具调用，请立即基于已核验的精确证据整理并输出完整、准确的最终结论；对尚未核实的部分如实标明边界即可。`,
+          });
+        }
       }
 
       if (!signal?.aborted && batchImages.length > 0 && this.modelInfo?.supportsVision) {
@@ -1551,6 +2244,7 @@ export class OpenAiRunner implements AgentRunner {
       );
     }
 
+    const loopBreakerEvents = loopBreaker.getEvents();
     return {
       finalText,
       toolCalls: recorded,
@@ -1565,6 +2259,8 @@ export class OpenAiRunner implements AgentRunner {
             },
           }
         : {}),
+      ...(compactionRecords.length > 0 ? { compactions: compactionRecords } : {}),
+      ...(loopBreakerEvents.length > 0 ? { loopBreakerEvents } : {}),
     };
   }
 

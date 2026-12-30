@@ -39,3 +39,14 @@ test("keepRecentToolBatches preserves the latest completed tool batch in tail wh
     tail:[{role:"user",content:"goal"},...b1],
   });
 });
+
+test("shouldDropTail rolls poisoned or duplicate latest tool batch into prefix with tail=[]",()=>{
+  const b1=[{role:"assistant",tool_calls:[{id:"t1"}]},{role:"tool",tool_call_id:"t1",content:"r1"}];
+  const b2=[{role:"assistant",tool_calls:[{id:"t2"}]},{role:"tool",tool_call_id:"t2",content:"r2"}];
+  const singleTurn=[{role:"user",content:"goal"},...b1,...b2];
+  const dropped=selectCompactionBoundary(singleTurn,{
+    keepRecentToolBatches:1,
+    shouldDropTail:(tail)=>tail.some(m=>m.role==="tool" && m.tool_call_id==="t2"),
+  })!;
+  assert.deepEqual(dropped,{prefix:singleTurn,tail:[]});
+});
