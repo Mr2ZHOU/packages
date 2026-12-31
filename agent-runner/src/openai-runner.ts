@@ -745,6 +745,20 @@ export function formatShellToolResultForWire(payload: unknown, maxBytes = DEFAUL
   return formatToolResultForWire(sanitized, maxBytes);
 }
 
+export function buildToolErrorWirePayload(result: Pick<ToolResult, "error" | "data">): Record<string, unknown> {
+  const errorMsg = typeof result.error === "string" && result.error.length > 0
+    ? result.error
+    : "Tool execution failed";
+  const data = result.data;
+  if (data === null || data === undefined) {
+    return { error: errorMsg };
+  }
+  if (typeof data === "object" && !Array.isArray(data)) {
+    return { ...(data as Record<string, unknown>), error: errorMsg };
+  }
+  return { error: errorMsg, details: data };
+}
+
 export function formatToolResultForWire(payload: unknown, maxBytes?: number): string {
   const sanitized = sanitizeToolPayloadForWire(payload);
   const serialized = JSON.stringify(sanitized);
@@ -1909,10 +1923,20 @@ export class OpenAiRunner implements AgentRunner {
       for (const call of toolCalls) {
         if (signal?.aborted) break;
         let input: Record<string, unknown> = {};
-        try {
-          input = JSON.parse(call.args || "{}");
-        } catch {
-          input = {};
+        let argsParseError: string | undefined;
+        if (call.args && call.args.trim().length > 0) {
+          try {
+            const parsed: unknown = JSON.parse(call.args);
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+              input = parsed as Record<string, unknown>;
+            } else {
+              argsParseError = `Invalid arguments for tool '${call.name}': expected a JSON object`;
+            }
+          } catch (err) {
+            const reason = err instanceof Error ? err.message : String(err);
+            const rawPreview = call.args.length > 240 ? `${call.args.slice(0, 240)}...` : call.args;
+            argsParseError = `Invalid JSON arguments for tool '${call.name}': ${reason}. Raw arguments: ${rawPreview}`;
+          }
         }
         callbacks.onToolCall(call.name, input, call.id);
 
@@ -1953,6 +1977,16 @@ export class OpenAiRunner implements AgentRunner {
         let result: ToolResult;
         if (!tool) {
           result = { success: false, data: null, error: "Tool '" + call.name + "' not found" };
+        } else if (argsParseError) {
+          result = {
+            success: false,
+            data: {
+              code: "INVALID_JSON_ARGUMENTS",
+              retryable: true,
+              hint: "Re-emit a valid JSON object matching this tool's input_schema.",
+            },
+            error: argsParseError,
+          };
         } else if (readKey && activeWindowReadKeys.has(readKey)) {
           isActiveWindowDup = true;
           const meta = activeWindowReadKeys.get(readKey)!;
@@ -2117,7 +2151,7 @@ export class OpenAiRunner implements AgentRunner {
         const maxToolBytes = opts.contextControl && this.modelInfo
           ? Math.min(64_000, Math.max(8_000, Math.floor(this.modelInfo.contextWindowTokens * 0.35)))
           : 64_000;
-        let wirePayload: unknown = result.success ? result.data : { error: result.error };
+        let wirePayload: unknown = result.success ? result.data : buildToolErrorWirePayload(result);
         const warnings: string[] = [];
         if (isPostCompactRepeat && repeatedPostCompactReads >= 2 && result.success) {
           warnings.push(`注意：该只读查询在压缩前已核验过（本轮压缩后已重复读取 ${repeatedPostCompactReads} 次）。请勿从头重读已查文件，仅补充缺失细节或直接基于已有证据输出最终结论。`);

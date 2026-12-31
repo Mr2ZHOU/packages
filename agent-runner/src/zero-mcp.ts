@@ -3,6 +3,7 @@ import { createSdkMcpServer, tool } from "@anthropic-ai/claude-agent-sdk";
 import type { RunnerTool } from "@zero/agent-types";
 import { LlmQuotaError, LlmProviderError } from "@zero/agent-types";
 import { toAllowedToolNames, toToolAliases } from "@zero/agent-mcp";
+import { buildToolErrorWirePayload } from "./openai-runner.js";
 
 /** MCP server 名，工具最终名形如 mcp__zero__<tool> */
 export const ZERO_MCP_NAME = "zero";
@@ -104,7 +105,7 @@ function toSdkTool(t: RunnerTool, fatalSink?: FatalErrorSink) {
           content: [
             {
               type: "text" as const,
-              text: JSON.stringify(r.success ? r.data : { error: r.error }),
+              text: JSON.stringify(r.success ? r.data : buildToolErrorWirePayload(r)),
             },
           ],
         };
