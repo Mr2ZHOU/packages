@@ -15,13 +15,34 @@ export interface RunBudgetPolicy {
   readonly maxLiveRefills?: number;
   readonly refillRounds?: number;
   readonly refillToolCalls?: number;
+  readonly autoExtendToolCalls?: number;
+  readonly autoExtendRounds?: number;
+  readonly maxToolCallsCeiling?: number;
+  readonly maxRoundsCeiling?: number;
+  readonly maxAutoExtensions?: number;
+  readonly maxCompactionsCeiling?: number;
+}
+
+export interface BudgetExtensionEvent {
+  readonly timestamp: string;
+  readonly atToolIndex: number;
+  readonly extensionCount: number;
+  readonly maxExtensions: number;
+  readonly previousHardToolCalls?: number;
+  readonly nextHardToolCalls?: number;
+  readonly nextSoftToolCalls?: number;
+  readonly maxToolCallsCeiling?: number;
+  readonly previousHardRounds: number;
+  readonly nextHardRounds: number;
+  readonly reason: string;
 }
 
 export type LoopBreakerKind =
   | "canonical_duplicate"
   | "post_compact_reread"
   | "shared_prefix_thrashing"
-  | "low_unique_target_ratio";
+  | "low_unique_target_ratio"
+  | "consecutive_error_loop";
 
 export type LoopBreakerAction =
   | "dedup_stub"
@@ -48,6 +69,10 @@ export interface LoopBreakerConfig {
   readonly minCallsForTargetRatio?: number;
   readonly minUniqueTargetRatio?: number;
   readonly activeDupBreakCount?: number;
+  readonly sameErrorWarnThreshold?: number;
+  readonly sameErrorBreakThreshold?: number;
+  readonly consecutiveErrorWarnThreshold?: number;
+  readonly consecutiveErrorBreakThreshold?: number;
 }
 
 export interface CompactionRecord {

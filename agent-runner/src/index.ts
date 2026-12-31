@@ -23,6 +23,7 @@ import {
   formatShellToolResultForWire,
   formatToolResultForWire,
   isBuiltInReadOnlySkillScript,
+  type BudgetExtensionEvent,
   type CompactionRecord,
   type ForceSynthesisController,
   type ForceSynthesisSignal,
@@ -41,6 +42,7 @@ export {
 export {
   UniversalLoopBreaker,
   DEFAULT_LOOP_BREAKER_CONFIG,
+  normalizeErrorSignature,
   type LoopBreakerAction,
   type LoopBreakerBatchDecision,
   type LoopBreakerCallInput,
@@ -48,6 +50,7 @@ export {
   type LoopBreakerConfig,
   type LoopBreakerEvent,
   type LoopBreakerKind,
+  type LoopBreakerProgressHealth,
   type ResolvedLoopBreakerConfig,
 } from "./loop-breaker.js";
 export {
@@ -68,6 +71,7 @@ export {
   isBuiltInReadOnlySkillScript,
 };
 export type {
+  BudgetExtensionEvent,
   CompactionRecord,
   ForceSynthesisController,
   ForceSynthesisSignal,

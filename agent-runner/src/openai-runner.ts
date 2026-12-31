@@ -37,6 +37,32 @@ export interface RunBudgetPolicy {
   readonly maxLiveRefills?: number;
   readonly refillRounds?: number;
   readonly refillToolCalls?: number;
+  /**
+   * Progress-aware adaptive budget extension: when > 0, hitting the current wave's
+   * `hardToolCalls` / `hardRounds` inspects recent progress health and automatically
+   * extends the budget up to `maxToolCallsCeiling` / `maxRoundsCeiling` while work is
+   * making genuine forward progress, or stops immediately when stalled/looping.
+   */
+  readonly autoExtendToolCalls?: number;
+  readonly autoExtendRounds?: number;
+  readonly maxToolCallsCeiling?: number;
+  readonly maxRoundsCeiling?: number;
+  readonly maxAutoExtensions?: number;
+  readonly maxCompactionsCeiling?: number;
+}
+
+export interface BudgetExtensionEvent {
+  readonly timestamp: string;
+  readonly atToolIndex: number;
+  readonly extensionCount: number;
+  readonly maxExtensions: number;
+  readonly previousHardToolCalls?: number;
+  readonly nextHardToolCalls?: number;
+  readonly nextSoftToolCalls?: number;
+  readonly maxToolCallsCeiling?: number;
+  readonly previousHardRounds: number;
+  readonly nextHardRounds: number;
+  readonly reason: string;
 }
 
 export interface CompactionRecord {
@@ -1036,26 +1062,55 @@ export class OpenAiRunner implements AgentRunner {
     const onCompactionRecord = typeof (callbacks as Record<string, unknown>).onCompactionRecord === "function"
       ? ((callbacks as Record<string, unknown>).onCompactionRecord as (record: CompactionRecord) => void)
       : undefined;
+    const onBudgetExtended = typeof (callbacks as Record<string, unknown>).onBudgetExtended === "function"
+      ? ((callbacks as Record<string, unknown>).onBudgetExtended as (event: BudgetExtensionEvent) => void)
+      : undefined;
 
-    // Configurable soft/hard step, tool-call, and compaction budgets
+    // Configurable soft/hard step, tool-call, and compaction budgets (with optional progress-aware auto-extension)
     const budgetPolicy = opts.budgetPolicy;
     const forceSynthesisOnHardLimit = budgetPolicy?.forceSynthesisOnHardLimit !== false;
     const maxLiveRefills = Math.max(0, budgetPolicy?.maxLiveRefills ?? 2);
     const refillRounds = Math.max(1, budgetPolicy?.refillRounds ?? 30);
     const refillToolCalls = Math.max(1, budgetPolicy?.refillToolCalls ?? 60);
     let liveRefillsUsed = 0;
+    const autoExtendToolCalls = budgetPolicy?.autoExtendToolCalls && budgetPolicy.autoExtendToolCalls > 0
+      ? Math.floor(budgetPolicy.autoExtendToolCalls)
+      : 0;
+    const autoExtendRounds = budgetPolicy?.autoExtendRounds && budgetPolicy.autoExtendRounds > 0
+      ? Math.floor(budgetPolicy.autoExtendRounds)
+      : 0;
+    const canAutoExtend = autoExtendToolCalls > 0 || autoExtendRounds > 0;
+    const maxAutoExtensions = canAutoExtend ? Math.max(1, budgetPolicy?.maxAutoExtensions ?? 6) : 0;
+    let autoExtensionsUsed = 0;
+    const initialHardRounds = budgetPolicy?.hardRounds !== undefined
+      ? Math.max(1, budgetPolicy.hardRounds)
+      : maxRounds;
+    const maxRoundsCeiling = canAutoExtend
+      ? Math.max(initialHardRounds, budgetPolicy?.maxRoundsCeiling ?? (initialHardRounds + autoExtendRounds * maxAutoExtensions))
+      : initialHardRounds;
+    const roundsLoopCap = canAutoExtend ? Math.max(maxRounds, maxRoundsCeiling) : maxRounds;
     let effectiveHardRounds = budgetPolicy?.hardRounds !== undefined
-      ? Math.min(maxRounds, Math.max(1, budgetPolicy.hardRounds))
+      ? Math.min(roundsLoopCap, initialHardRounds)
       : maxRounds;
     let effectiveSoftRounds = budgetPolicy?.softRounds;
     let effectiveHardToolCalls = budgetPolicy?.hardToolCalls;
     let effectiveSoftToolCalls = budgetPolicy?.softToolCalls;
+    const maxToolCallsCeiling = canAutoExtend && effectiveHardToolCalls !== undefined
+      ? Math.max(effectiveHardToolCalls, budgetPolicy?.maxToolCallsCeiling ?? (effectiveHardToolCalls + autoExtendToolCalls * maxAutoExtensions))
+      : effectiveHardToolCalls;
     let effectiveMaxCompactions =
       budgetPolicy?.maxCompactions
       ?? opts.contextControl?.maxCompactions
       ?? DEFAULT_MAX_COMPACTIONS;
+    const maxCompactionsCeiling = canAutoExtend
+      ? Math.max(effectiveMaxCompactions, budgetPolicy?.maxCompactionsCeiling ?? (effectiveMaxCompactions + maxAutoExtensions))
+      : effectiveMaxCompactions;
     let waveRounds = 0;
     let waveToolCalls = 0;
+    let waveStartToolIndex = 0;
+    let waveStartStateEpoch = 0;
+    let latestCompletedTodos = 0;
+    let waveStartCompletedTodos = 0;
     let softBudgetWarned = false;
     let synthesisGraceRemaining = 0;
     let lastConsumedForceVersion = -1;
@@ -1156,6 +1211,9 @@ export class OpenAiRunner implements AgentRunner {
           liveRefillsUsed++;
           waveRounds = 0;
           waveToolCalls = 0;
+          waveStartToolIndex = recorded.length;
+          waveStartStateEpoch = loopBreaker.getStateEpoch();
+          waveStartCompletedTodos = latestCompletedTodos;
           if (budgetPolicy.hardRounds !== undefined) {
             effectiveHardRounds = Math.max(effectiveHardRounds, round + refillRounds);
           }
@@ -1187,9 +1245,18 @@ export class OpenAiRunner implements AgentRunner {
       ) {
         softBudgetWarned = true;
         // Append trailing non-system advisory so working[0] (system prompt) stays byte-for-byte frozen for Prompt Cache.
+        const hasRemainingAutoExtend =
+          canAutoExtend
+          && autoExtensionsUsed < maxAutoExtensions
+          && (
+            (effectiveHardToolCalls !== undefined && maxToolCallsCeiling !== undefined && effectiveHardToolCalls < maxToolCallsCeiling)
+            || effectiveHardRounds < maxRoundsCeiling
+          );
         working.push({
           role: "user",
-          content: `<budget_advisory level="warn">\n本轮已完成 ${waveToolCalls} 次工具调用 / ${waveRounds} 轮迭代，接近软预算阈值。请勿重复扫描已查文件，优先按 todo_write 收口关键缺口或将独立子模块委派给有界子角色，并尽快整理输出最终结论。\n</budget_advisory>`,
+          content: hasRemainingAutoExtend
+            ? `<budget_advisory level="warn">\n本轮已完成 ${waveToolCalls} 次工具调用 / ${waveRounds} 轮迭代（阶段检查点）。请勿重复扫描已查文件，保持高效推进并及时更新 todo_write；只要任务持续有效推进，系统将自动按需扩容（安全上限 ${maxToolCallsCeiling ?? "不限"} 次），若陷入重复或连续报错则会自动收敛。\n</budget_advisory>`
+            : `<budget_advisory level="warn">\n本轮已完成 ${waveToolCalls} 次工具调用 / ${waveRounds} 轮迭代，接近软预算阈值。请勿重复扫描已查文件，优先按 todo_write 收口关键缺口或将独立子模块委派给有界子角色，并尽快整理输出最终结论。\n</budget_advisory>`,
         });
       }
 
@@ -2131,6 +2198,35 @@ export class OpenAiRunner implements AgentRunner {
           }
         }
 
+        if (call.name === "todo_write" && result.success && Array.isArray(input.todos)) {
+          latestCompletedTodos = input.todos.filter(
+            item => item && typeof item === "object" && (item as { status?: unknown }).status === "completed",
+          ).length;
+        }
+
+        const nestedDataObj = resultDataObj && resultDataObj.data && typeof resultDataObj.data === "object" && !Array.isArray(resultDataObj.data)
+          ? (resultDataObj.data as Record<string, unknown>)
+          : undefined;
+        const structuredOutcome = typeof nestedDataObj?.outcome === "string"
+          ? nestedDataObj.outcome
+          : typeof resultDataObj?.outcome === "string"
+            ? resultDataObj.outcome
+            : undefined;
+        const structuredFailureOutcome = structuredOutcome === "error" || structuredOutcome === "dirty_worktree";
+        const toolSucceeded = result.success && (exitCode === undefined || exitCode === null || exitCode === 0) && !structuredFailureOutcome;
+        const rawErrorText = !toolSucceeded
+          ? (
+              (typeof result.error === "string" && result.error.trim())
+              || (typeof nestedDataObj?.stderr === "string" && nestedDataObj.stderr.trim())
+              || (typeof nestedDataObj?.hint === "string" && nestedDataObj.hint.trim())
+              || (resultDataObj && typeof resultDataObj.error === "string" && resultDataObj.error.trim())
+              || (resultDataObj && typeof resultDataObj.stderr === "string" && resultDataObj.stderr.trim())
+              || (structuredFailureOutcome ? `outcome_${structuredOutcome}` : undefined)
+              || (exitCode !== undefined && exitCode !== null && exitCode !== 0 ? `exit_code_${exitCode}` : "tool_error")
+            )
+          : undefined;
+        const stateChanged = accessClass === "mutating" && toolSucceeded && !(resultDataObj && resultDataObj.unchanged === true);
+
         const callLoopOutcome = loopBreaker.recordCall({
           atToolIndex,
           toolCallId: call.id,
@@ -2145,6 +2241,9 @@ export class OpenAiRunner implements AgentRunner {
           wasActiveDup: isActiveWindowDup,
           activeDupHitCount,
           wasPostCompactRepeat: isPostCompactRepeat,
+          succeeded: toolSucceeded,
+          ...(rawErrorText !== undefined ? { errorSignature: rawErrorText } : {}),
+          stateChanged,
         });
         for (const ev of callLoopOutcome.events) onLoopBreaker?.(ev);
 
@@ -2229,14 +2328,104 @@ export class OpenAiRunner implements AgentRunner {
         const hitHardTools = effectiveHardToolCalls !== undefined && waveToolCalls >= effectiveHardToolCalls;
         const hitHardRounds = budgetPolicy?.hardRounds !== undefined && (round + 1 >= effectiveHardRounds);
         if (hitHardTools || hitHardRounds) {
-          forceFinalSynthesis = true;
-          if (round + 1 >= effectiveHardRounds) {
-            synthesisGraceRemaining = Math.max(synthesisGraceRemaining, 1);
+          let extended = false;
+          let extensionDenialReason: string | undefined;
+          if (canAutoExtend && autoExtensionsUsed < maxAutoExtensions) {
+            const canBumpTools =
+              effectiveHardToolCalls !== undefined
+              && maxToolCallsCeiling !== undefined
+              && autoExtendToolCalls > 0
+              && effectiveHardToolCalls < maxToolCallsCeiling;
+            const canBumpRounds = autoExtendRounds > 0 && effectiveHardRounds < maxRoundsCeiling;
+            if ((hitHardTools && canBumpTools) || (hitHardRounds && canBumpRounds)) {
+              const health = loopBreaker.getProgressHealth(waveStartToolIndex, waveStartStateEpoch);
+              const failureRate = health.recentCalls > 0 ? health.recentFailures / health.recentCalls : 0;
+              const dupRate = health.recentCalls > 0 ? health.recentDuplicates / health.recentCalls : 0;
+              const todoDelta = Math.max(0, latestCompletedTodos - waveStartCompletedTodos);
+              const uniqueRatio = health.recentCalls > 0 ? health.uniqueTargets / health.recentCalls : 0;
+              const hasForwardProgress =
+                health.stateEpochAdvancesSince >= 1
+                || todoDelta >= 1
+                || (health.recentCalls >= 4 && uniqueRatio >= 0.45 && health.recentSteerWarnings === 0);
+
+              if (health.consecutiveFailures >= 4 || failureRate > 0.4) {
+                extensionDenialReason = `近期工具失败率过高（${health.recentFailures}/${health.recentCalls}，连续失败 ${health.consecutiveFailures} 次），未触发自动扩容`;
+              } else if (dupRate >= 0.3) {
+                extensionDenialReason = `近期重复调用占比过高（${health.recentDuplicates}/${health.recentCalls}），未触发自动扩容`;
+              } else if (!hasForwardProgress) {
+                extensionDenialReason = `当前阶段未检测到足够有效推进（状态推进 ${health.stateEpochAdvancesSince} 次、完成待办 +${todoDelta}、唯一目标 ${health.uniqueTargets}/${health.recentCalls}），未触发自动扩容`;
+              } else {
+                autoExtensionsUsed++;
+                const prevHardTools = effectiveHardToolCalls;
+                const prevHardRounds = effectiveHardRounds;
+                if (effectiveHardToolCalls !== undefined && maxToolCallsCeiling !== undefined && autoExtendToolCalls > 0) {
+                  effectiveHardToolCalls = Math.min(
+                    maxToolCallsCeiling,
+                    Math.max(effectiveHardToolCalls, waveToolCalls) + autoExtendToolCalls,
+                  );
+                  if (effectiveSoftToolCalls !== undefined) {
+                    effectiveSoftToolCalls = Math.min(
+                      effectiveHardToolCalls - 1,
+                      Math.max(waveToolCalls + 1, effectiveHardToolCalls - Math.max(1, Math.floor(autoExtendToolCalls * 0.3))),
+                    );
+                  }
+                }
+                if (autoExtendRounds > 0) {
+                  effectiveHardRounds = Math.min(
+                    maxRoundsCeiling,
+                    Math.max(effectiveHardRounds, round + 1) + autoExtendRounds,
+                  );
+                  if (effectiveSoftRounds !== undefined) {
+                    effectiveSoftRounds = Math.min(
+                      effectiveHardRounds - 1,
+                      Math.max(waveRounds + 1, effectiveHardRounds - Math.max(1, Math.floor(autoExtendRounds * 0.3))),
+                    );
+                  }
+                }
+                if (compactionCount >= effectiveMaxCompactions && effectiveMaxCompactions < maxCompactionsCeiling) {
+                  effectiveMaxCompactions = Math.min(maxCompactionsCeiling, effectiveMaxCompactions + 1);
+                }
+                softBudgetWarned = false;
+                waveStartToolIndex = recorded.length;
+                waveStartStateEpoch = loopBreaker.getStateEpoch();
+                waveStartCompletedTodos = latestCompletedTodos;
+                const reasonParts: string[] = [];
+                if (health.stateEpochAdvancesSince > 0) reasonParts.push(`有效状态推进 ${health.stateEpochAdvancesSince} 次`);
+                if (todoDelta > 0) reasonParts.push(`完成待办 +${todoDelta}`);
+                if (reasonParts.length === 0) reasonParts.push(`独立探索目标 ${health.uniqueTargets}/${health.recentCalls}`);
+                const extReason = reasonParts.join("，");
+                onBudgetExtended?.({
+                  timestamp: new Date().toISOString(),
+                  atToolIndex: recorded.length,
+                  extensionCount: autoExtensionsUsed,
+                  maxExtensions: maxAutoExtensions,
+                  ...(prevHardTools !== undefined ? { previousHardToolCalls: prevHardTools } : {}),
+                  ...(effectiveHardToolCalls !== undefined ? { nextHardToolCalls: effectiveHardToolCalls } : {}),
+                  ...(effectiveSoftToolCalls !== undefined ? { nextSoftToolCalls: effectiveSoftToolCalls } : {}),
+                  ...(maxToolCallsCeiling !== undefined ? { maxToolCallsCeiling } : {}),
+                  previousHardRounds: prevHardRounds,
+                  nextHardRounds: effectiveHardRounds,
+                  reason: extReason,
+                });
+                working.push({
+                  role: "user",
+                  content: `<budget_extended count="${autoExtensionsUsed}" max="${maxAutoExtensions}">\n检测到任务正在持续有效推进（${extReason}），系统已自动扩容工具预算至 ${effectiveHardToolCalls ?? "不限"} 次 / ${effectiveHardRounds} 轮（安全上限 ${maxToolCallsCeiling ?? "不限"} 次）。请继续高效推进剩余步骤，避免重复查询，并及时更新 todo_write。\n</budget_extended>`,
+                });
+                extended = true;
+              }
+            }
           }
-          working.push({
-            role: "user",
-            content: `[系统强制收敛指令] 本轮已达到步数/工具预算上限（已执行 ${recorded.length} 次工具调用 / ${round + 1} 轮）。下一轮将不再提供工具调用，请立即基于已核验的精确证据整理并输出完整、准确的最终结论；对尚未核实的部分如实标明边界即可。`,
-          });
+          if (!extended) {
+            forceFinalSynthesis = true;
+            if (round + 1 >= effectiveHardRounds) {
+              synthesisGraceRemaining = Math.max(synthesisGraceRemaining, 1);
+            }
+            const denialNote = extensionDenialReason ? `（${extensionDenialReason}）` : "";
+            working.push({
+              role: "user",
+              content: `[系统强制收敛指令] 本轮已达到步数/工具预算上限（已执行 ${recorded.length} 次工具调用 / ${round + 1} 轮）${denialNote}。下一轮将不再提供工具调用，请立即基于已核验的精确证据整理并输出完整、准确的最终结论；对尚未核实的部分如实标明边界即可。`,
+            });
+          }
         }
       }
 

@@ -7,6 +7,7 @@ import {
   createForceSynthesisController,
   formatShellToolResultForWire,
   isBuiltInReadOnlySkillScript,
+  type BudgetExtensionEvent,
   type CompactionRecord,
 } from "../openai-runner.js";
 import type { LoopBreakerEvent } from "../loop-breaker.js";
@@ -987,4 +988,256 @@ test("review_worktree_create/dispose/list are classified as non_mutating_meta: p
   assert.equal(listCalls, 1);
   assert.equal(disposeCalls, 1);
   assert.equal(readCalls, 1, "review_worktree_* calls must not clear activeWindowReadKeys/readLedger");
+});
+
+test("progress-aware adaptive budget auto-extends across multi-branch cherry-pick without false loop-breaker hits", async () => {
+  const runner = new OpenAiRunner("http://fake/v1", "test-model", undefined, "secret", 5000, {
+    providerId: "p",
+    supportsVision: false,
+    contextWindowTokens: 128_000,
+    providerManagedOutput: true,
+  });
+  const extensions: BudgetExtensionEvent[] = [];
+  const loopEvents: LoopBreakerEvent[] = [];
+  const branches = ["b1", "b2", "b3", "b4", "b5", "b6"];
+  let branchIdx = 0;
+  let phaseInBranch = 0;
+
+  const tools: RunnerTool[] = [
+    {
+      name: "git_branch",
+      description: "switch branch",
+      inputSchema: { type: "object", properties: { action: { type: "string" }, branch: { type: "string" } }, required: ["action"] },
+      execute: async (input) => ({ success: true, data: { branch: input.branch, head: `sha-${String(input.branch)}` } }),
+    },
+    {
+      name: "git_integrate",
+      description: "cherry-pick",
+      inputSchema: { type: "object", properties: { action: { type: "string" }, operation: { type: "string" }, target: { type: "string" } }, required: ["action"] },
+      execute: async () => ({ success: true, data: { data: { outcome: "applied" } } }),
+    },
+    {
+      name: "inspect_workspace_git",
+      description: "inspect git",
+      inputSchema: { type: "object", properties: { action: { type: "string" } }, required: ["action"] },
+      execute: async () => ({ success: true, data: { branch: branches[Math.min(branchIdx, branches.length - 1)] } }),
+    },
+  ];
+
+  (runner as unknown as { client: unknown }).client = {
+    baseURL: "http://fake/v1",
+    chat: {
+      completions: {
+        async create(req: { tools?: unknown[] }) {
+          if (!req.tools || req.tools.length === 0) {
+            return makeStream([{ delta: { content: "forced early" }, finish_reason: "stop" }]);
+          }
+          if (branchIdx >= branches.length) {
+            return makeStream([{ delta: { content: "全部 6 个分支均已 cherry-pick 完成。" }, finish_reason: "stop" }]);
+          }
+          const b = branches[branchIdx]!;
+          let call: { name: string; args: Record<string, unknown> };
+          if (phaseInBranch === 0) {
+            call = { name: "git_branch", args: { action: "switchBranch", branch: b } };
+            phaseInBranch = 1;
+          } else if (phaseInBranch === 1) {
+            call = { name: "git_integrate", args: { action: "integrateStart", operation: "cherry-pick", target: "6e9c8dc" } };
+            phaseInBranch = 2;
+          } else {
+            call = { name: "inspect_workspace_git", args: { action: "snapshot" } };
+            phaseInBranch = 0;
+            branchIdx++;
+          }
+          return makeStream([{
+            delta: { tool_calls: [{ index: 0, id: `mb-${branchIdx}-${phaseInBranch}`, function: { name: call.name, arguments: JSON.stringify(call.args) } }] },
+            finish_reason: "tool_calls",
+          }]);
+        },
+      },
+    },
+  };
+
+  const res = await runner.run({
+    system: "Pick commit across 6 branches.",
+    messages: [{ role: "user", content: "pick 6e9c8dc to b1..b6" }],
+    tools,
+    callbacks: {
+      ...noopCallbacks,
+      onLoopBreaker: (ev: LoopBreakerEvent) => loopEvents.push(ev),
+      onBudgetExtended: (ev: BudgetExtensionEvent) => extensions.push(ev),
+    } as typeof noopCallbacks,
+    maxRounds: 30,
+    maxContextTokens: 128_000,
+    budgetPolicy: {
+      softToolCalls: 4,
+      hardToolCalls: 6,
+      softRounds: 4,
+      hardRounds: 6,
+      autoExtendToolCalls: 6,
+      autoExtendRounds: 6,
+      maxAutoExtensions: 4,
+      maxToolCallsCeiling: 30,
+      maxRoundsCeiling: 30,
+      forceSynthesisOnHardLimit: true,
+    },
+  });
+
+  assert.equal(res.finishReason, "completed");
+  assert.match(res.finalText, /全部 6 个分支均已 cherry-pick 完成/);
+  assert.equal(res.toolCalls.length, 18, "all 6 branches x 3 calls must finish");
+  assert.ok(extensions.length >= 2, `expected >= 2 adaptive budget extensions, got ${extensions.length}`);
+  assert.equal(extensions[0]!.previousHardToolCalls, 6);
+  assert.equal(extensions[0]!.nextHardToolCalls, 12);
+  assert.equal(
+    loopEvents.some(e => e.action === "force_final_synthesis" || e.action === "steer_warning"),
+    false,
+    `healthy multi-branch cherry-pick must NOT trigger loop breaker warnings/breaks: ${JSON.stringify(loopEvents)}`,
+  );
+});
+
+test("consecutive_error_loop breaks repeating tool failures rapidly even when adaptive budget ceiling is huge", async () => {
+  const runner = new OpenAiRunner("http://fake/v1", "test-model", undefined, "secret", 5000, {
+    providerId: "p",
+    supportsVision: false,
+    contextWindowTokens: 128_000,
+    providerManagedOutput: true,
+  });
+  const loopEvents: LoopBreakerEvent[] = [];
+  const extensions: BudgetExtensionEvent[] = [];
+  let step = 0;
+
+  const tools: RunnerTool[] = [
+    {
+      name: "git_integrate",
+      description: "cherry-pick",
+      inputSchema: { type: "object", properties: { action: { type: "string" }, target: { type: "string" } }, required: ["action"] },
+      execute: async () => ({
+        success: false,
+        data: null,
+        error: "请先关闭此仓库中打开的文件，再执行此操作",
+      }),
+    },
+  ];
+
+  (runner as unknown as { client: unknown }).client = {
+    baseURL: "http://fake/v1",
+    chat: {
+      completions: {
+        async create(req: { tools?: unknown[] }) {
+          step++;
+          if (!req.tools || req.tools.length === 0) {
+            return makeStream([{ delta: { content: "连续报错已熔断并汇报阻塞原因。" }, finish_reason: "stop" }]);
+          }
+          // Vary target SHA slightly every time so canonicalKey differs, testing pure error-signature loop detection!
+          const fakeSha = `6e9c8d${step}`;
+          return makeStream([{
+            delta: { tool_calls: [{ index: 0, id: `err-${step}`, function: { name: "git_integrate", arguments: JSON.stringify({ action: "integrateStart", target: fakeSha }) } }] },
+            finish_reason: "tool_calls",
+          }]);
+        },
+      },
+    },
+  };
+
+  const res = await runner.run({
+    system: "Pick commit.",
+    messages: [{ role: "user", content: "cherry-pick" }],
+    tools,
+    callbacks: {
+      ...noopCallbacks,
+      onLoopBreaker: (ev: LoopBreakerEvent) => loopEvents.push(ev),
+      onBudgetExtended: (ev: BudgetExtensionEvent) => extensions.push(ev),
+    } as typeof noopCallbacks,
+    maxRounds: 100,
+    maxContextTokens: 128_000,
+    budgetPolicy: {
+      softToolCalls: 80,
+      hardToolCalls: 120,
+      autoExtendToolCalls: 100,
+      maxAutoExtensions: 8,
+      maxToolCallsCeiling: 1000,
+      forceSynthesisOnHardLimit: true,
+    },
+  });
+
+  assert.equal(res.finishReason, "completed");
+  assert.match(res.finalText, /连续报错已熔断/);
+  assert.ok(res.toolCalls.length <= 5, `expected error loop to break within <=5 calls, got ${res.toolCalls.length}`);
+  assert.equal(extensions.length, 0);
+  assert.ok(loopEvents.some(e => e.kind === "consecutive_error_loop" && e.action === "steer_warning"));
+  assert.ok(loopEvents.some(e => e.kind === "consecutive_error_loop" && e.action === "force_final_synthesis"));
+});
+
+test("adaptive budget DENIES extension at checkpoint when recent failure rate is high (>40%)", async () => {
+  const runner = new OpenAiRunner("http://fake/v1", "test-model", undefined, "secret", 5000, {
+    providerId: "p",
+    supportsVision: false,
+    contextWindowTokens: 128_000,
+    providerManagedOutput: true,
+  });
+  const extensions: BudgetExtensionEvent[] = [];
+  let step = 0;
+
+  const tools: RunnerTool[] = [
+    {
+      name: "run_shell",
+      description: "shell",
+      inputSchema: { type: "object", properties: { command: { type: "string" } }, required: ["command"] },
+      execute: async (input) => {
+        const idx = Number(String(input.command).replace(/\D+/g, ""));
+        // Alternating fail/fail/ok/fail/fail -> 60%+ failure rate without hitting consecutiveErrorBreakThreshold=6
+        const ok = idx % 3 === 0;
+        return ok
+          ? { success: true, data: { exitCode: 0, stdout: "ok" } }
+          : { success: false, data: { exitCode: 1, stderr: `unique err ${idx}` }, error: `unique err ${idx}` };
+      },
+    },
+  ];
+
+  (runner as unknown as { client: unknown }).client = {
+    baseURL: "http://fake/v1",
+    chat: {
+      completions: {
+        async create(req: { tools?: unknown[] }) {
+          step++;
+          if (!req.tools || req.tools.length === 0) {
+            return makeStream([{ delta: { content: "高失败率拒绝扩容并收敛。" }, finish_reason: "stop" }]);
+          }
+          return makeStream([{
+            delta: { tool_calls: [{ index: 0, id: `sh-${step}`, function: { name: "run_shell", arguments: JSON.stringify({ command: `cmd_${step}` }) } }] },
+            finish_reason: "tool_calls",
+          }]);
+        },
+      },
+    },
+  };
+
+  const res = await runner.run({
+    system: "Run checks.",
+    messages: [{ role: "user", content: "run" }],
+    tools,
+    callbacks: {
+      ...noopCallbacks,
+      onBudgetExtended: (ev: BudgetExtensionEvent) => extensions.push(ev),
+    } as typeof noopCallbacks,
+    maxRounds: 30,
+    maxContextTokens: 128_000,
+    budgetPolicy: {
+      softToolCalls: 3,
+      hardToolCalls: 5,
+      softRounds: 3,
+      hardRounds: 5,
+      autoExtendToolCalls: 10,
+      autoExtendRounds: 10,
+      maxAutoExtensions: 3,
+      maxToolCallsCeiling: 35,
+      maxRoundsCeiling: 35,
+      forceSynthesisOnHardLimit: true,
+    },
+  });
+
+  assert.equal(res.finishReason, "completed");
+  assert.match(res.finalText, /高失败率拒绝扩容/);
+  assert.equal(res.toolCalls.length, 5, "must stop at initial hardToolCalls=5 without extending");
+  assert.equal(extensions.length, 0);
 });

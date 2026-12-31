@@ -11,7 +11,8 @@ export type LoopBreakerKind =
   | "canonical_duplicate"
   | "post_compact_reread"
   | "shared_prefix_thrashing"
-  | "low_unique_target_ratio";
+  | "low_unique_target_ratio"
+  | "consecutive_error_loop";
 
 export type LoopBreakerAction =
   | "dedup_stub"
@@ -38,6 +39,10 @@ export interface LoopBreakerConfig {
   readonly minCallsForTargetRatio?: number;
   readonly minUniqueTargetRatio?: number;
   readonly activeDupBreakCount?: number;
+  readonly sameErrorWarnThreshold?: number;
+  readonly sameErrorBreakThreshold?: number;
+  readonly consecutiveErrorWarnThreshold?: number;
+  readonly consecutiveErrorBreakThreshold?: number;
 }
 
 export interface ResolvedLoopBreakerConfig {
@@ -52,6 +57,10 @@ export interface ResolvedLoopBreakerConfig {
   readonly minCallsForTargetRatio: number;
   readonly minUniqueTargetRatio: number;
   readonly activeDupBreakCount: number;
+  readonly sameErrorWarnThreshold: number;
+  readonly sameErrorBreakThreshold: number;
+  readonly consecutiveErrorWarnThreshold: number;
+  readonly consecutiveErrorBreakThreshold: number;
 }
 
 export const DEFAULT_LOOP_BREAKER_CONFIG: ResolvedLoopBreakerConfig = {
@@ -66,6 +75,10 @@ export const DEFAULT_LOOP_BREAKER_CONFIG: ResolvedLoopBreakerConfig = {
   minCallsForTargetRatio: 12,
   minUniqueTargetRatio: 0.30,
   activeDupBreakCount: 6,
+  sameErrorWarnThreshold: 3,
+  sameErrorBreakThreshold: 5,
+  consecutiveErrorWarnThreshold: 4,
+  consecutiveErrorBreakThreshold: 6,
 };
 
 export interface LoopBreakerCallInput {
@@ -82,6 +95,9 @@ export interface LoopBreakerCallInput {
   readonly wasActiveDup?: boolean;
   readonly activeDupHitCount?: number;
   readonly wasPostCompactRepeat?: boolean;
+  readonly succeeded?: boolean;
+  readonly errorSignature?: string;
+  readonly stateChanged?: boolean;
 }
 
 export interface LoopBreakerCallOutcome {
@@ -97,18 +113,43 @@ export interface LoopBreakerBatchDecision {
   readonly events: LoopBreakerEvent[];
 }
 
+export interface LoopBreakerProgressHealth {
+  readonly recentCalls: number;
+  readonly recentFailures: number;
+  readonly consecutiveFailures: number;
+  readonly recentDuplicates: number;
+  readonly uniqueTargets: number;
+  readonly stateEpoch: number;
+  readonly stateEpochAdvancesSince: number;
+  readonly recentSteerWarnings: number;
+}
+
 interface WindowEntry {
   readonly atToolIndex: number;
   readonly toolCallId: string;
   readonly toolName: string;
   readonly canonicalKey: string;
+  readonly scopedKey: string;
   readonly targetKey: string;
+  readonly stateEpoch: number;
   readonly isReadOnly: boolean;
   readonly isNonMutatingMeta: boolean;
   readonly isShell: boolean;
   readonly rawShellCommand?: string;
   readonly strippedNoopPrefixes: number;
   readonly wasDuplicate: boolean;
+  readonly succeeded: boolean;
+  readonly errorSignature?: string;
+}
+
+export function normalizeErrorSignature(raw: string | undefined): string | undefined {
+  if (!raw || !raw.trim()) return undefined;
+  return raw
+    .replace(/[0-9a-f]{7,64}/gi, "<sha>")
+    .replace(/\b\d+\b/g, "<n>")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 160);
 }
 
 export class UniversalLoopBreaker {
@@ -118,6 +159,10 @@ export class UniversalLoopBreaker {
   private readonly poisonedCallIds = new Set<string>();
   private prefixWarned = false;
   private targetRatioWarned = false;
+  private errorLoopWarned = false;
+  private stateEpoch = 0;
+  private lastMutationRawKey: string | null = null;
+  private consecutiveFailures = 0;
 
   constructor(config?: LoopBreakerConfig) {
     this.config = {
@@ -132,6 +177,10 @@ export class UniversalLoopBreaker {
       minCallsForTargetRatio: Math.max(4, config?.minCallsForTargetRatio ?? DEFAULT_LOOP_BREAKER_CONFIG.minCallsForTargetRatio),
       minUniqueTargetRatio: config?.minUniqueTargetRatio ?? DEFAULT_LOOP_BREAKER_CONFIG.minUniqueTargetRatio,
       activeDupBreakCount: Math.max(2, config?.activeDupBreakCount ?? DEFAULT_LOOP_BREAKER_CONFIG.activeDupBreakCount),
+      sameErrorWarnThreshold: Math.max(2, config?.sameErrorWarnThreshold ?? DEFAULT_LOOP_BREAKER_CONFIG.sameErrorWarnThreshold),
+      sameErrorBreakThreshold: Math.max(3, config?.sameErrorBreakThreshold ?? DEFAULT_LOOP_BREAKER_CONFIG.sameErrorBreakThreshold),
+      consecutiveErrorWarnThreshold: Math.max(2, config?.consecutiveErrorWarnThreshold ?? DEFAULT_LOOP_BREAKER_CONFIG.consecutiveErrorWarnThreshold),
+      consecutiveErrorBreakThreshold: Math.max(3, config?.consecutiveErrorBreakThreshold ?? DEFAULT_LOOP_BREAKER_CONFIG.consecutiveErrorBreakThreshold),
     };
   }
 
@@ -139,8 +188,22 @@ export class UniversalLoopBreaker {
   recordCall(input: LoopBreakerCallInput): LoopBreakerCallOutcome {
     const events: LoopBreakerEvent[] = [];
     const strippedNoopPrefixes = input.strippedNoopPrefixes ?? 0;
+    const succeeded = input.succeeded !== false;
+    const errorSignature = !succeeded ? normalizeErrorSignature(input.errorSignature) : undefined;
+    const isMutating = !input.isReadOnly && !input.isNonMutatingMeta;
     const recentDupSlice = this.window.slice(-this.config.dupWindowSize);
-    const priorSameKeyCount = recentDupSlice.filter(e => e.canonicalKey === input.canonicalKey).length;
+
+    // Epoch-scoped duplicate check:
+    // - Within the same workspace stateEpoch, identical canonicalKeys count as duplicates.
+    // - Repeating the exact same mutating call back-to-back (matching lastMutationRawKey) STILL counts
+    //   as a duplicate and NEVER advances stateEpoch, preserving protection against blind edit/command loops.
+    // - Conversely, when a DISTINCT mutating action succeeds (e.g., switching to branch #2 or editing file #2),
+    //   stateEpoch advances so subsequent inspection/cherry-pick/test calls on the new state are NOT false positives!
+    const isBackToBackSameMutation = isMutating && this.lastMutationRawKey === input.canonicalKey;
+    const scopedKey = `${this.stateEpoch}::${input.canonicalKey}`;
+    const priorSameKeyCount = isBackToBackSameMutation
+      ? recentDupSlice.filter(e => e.canonicalKey === input.canonicalKey).length
+      : recentDupSlice.filter(e => e.scopedKey === scopedKey).length;
     const wasDuplicate = Boolean(input.wasActiveDup || input.wasPostCompactRepeat || priorSameKeyCount > 0);
     let warning: string | undefined;
     let poisoned = Boolean(input.wasActiveDup || input.wasPostCompactRepeat || strippedNoopPrefixes > 0);
@@ -165,7 +228,7 @@ export class UniversalLoopBreaker {
       } else {
         pushEvent("canonical_duplicate", "dedup_stub", `${input.toolName} deduplicated (hit #${hit})`);
       }
-    } else if (!input.isReadOnly && !input.isNonMutatingMeta && priorSameKeyCount >= 2) {
+    } else if (isMutating && priorSameKeyCount >= 2) {
       // 3rd identical non-readonly / script call within rolling dup window -> steering warning
       warning = `检测到工具 ${input.toolName} 以完全相同的参数在近期连续调用 ${priorSameKeyCount + 1} 次。请勿重复执行相同操作，先核查前序输出或调整思路。`;
       pushEvent("canonical_duplicate", "steer_warning", `${input.toolName} repeated ${priorSameKeyCount + 1}x in rolling window`);
@@ -176,21 +239,42 @@ export class UniversalLoopBreaker {
       poisoned = true;
     }
 
+    if (!input.isNonMutatingMeta) {
+      if (succeeded) {
+        this.consecutiveFailures = 0;
+        this.errorLoopWarned = false;
+      } else {
+        this.consecutiveFailures++;
+        poisoned = true;
+      }
+    }
+
+    const entryEpoch = this.stateEpoch;
     this.window.push({
       atToolIndex: input.atToolIndex,
       toolCallId: input.toolCallId,
       toolName: input.toolName,
       canonicalKey: input.canonicalKey,
+      scopedKey,
       targetKey: input.targetKey,
+      stateEpoch: entryEpoch,
       isReadOnly: input.isReadOnly,
       isNonMutatingMeta: input.isNonMutatingMeta,
       isShell: input.isShell,
       ...(input.rawShellCommand !== undefined ? { rawShellCommand: input.rawShellCommand } : {}),
       strippedNoopPrefixes,
       wasDuplicate,
+      succeeded,
+      ...(errorSignature ? { errorSignature } : {}),
     });
     if (this.window.length > this.config.windowSize) {
       this.window.splice(0, this.window.length - this.config.windowSize);
+    }
+
+    // Advance workspace stateEpoch ONLY when a distinct, non-duplicate mutating action actually succeeded.
+    if (isMutating && succeeded && !wasDuplicate && input.stateChanged !== false) {
+      this.stateEpoch++;
+      this.lastMutationRawKey = input.canonicalKey;
     }
 
     if (poisoned) {
@@ -224,7 +308,52 @@ export class UniversalLoopBreaker {
       events.push(ev);
     };
 
-    // 1. Post-compaction canonical re-read threshold
+    // 1. Consecutive / repeating error loop detection (catches failing tool dead loops fast!)
+    const errorSlice = this.window.slice(-this.config.dupWindowSize).filter(e => !e.isNonMutatingMeta && !e.succeeded);
+    let maxSameErrorCount = 0;
+    let maxSameErrorSample = "";
+    const errorBuckets = new Map<string, number>();
+    for (const e of errorSlice) {
+      if (!e.errorSignature) continue;
+      const bucket = `${e.toolName}::${e.errorSignature}`;
+      const next = (errorBuckets.get(bucket) ?? 0) + 1;
+      errorBuckets.set(bucket, next);
+      if (next > maxSameErrorCount) {
+        maxSameErrorCount = next;
+        maxSameErrorSample = `${e.toolName}: ${e.errorSignature}`;
+      }
+    }
+    if (
+      this.consecutiveFailures >= this.config.consecutiveErrorBreakThreshold
+      || maxSameErrorCount >= this.config.sameErrorBreakThreshold
+    ) {
+      for (const id of state.batchToolCallIds) this.poisonedCallIds.add(id);
+      const detail = maxSameErrorCount >= this.config.sameErrorBreakThreshold
+        ? `相同工具报错在最近窗口内重复 ${maxSameErrorCount} 次（${maxSameErrorSample}）`
+        : `连续 ${this.consecutiveFailures} 次工具调用均失败`;
+      emit("consecutive_error_loop", "force_final_synthesis", detail);
+      return { shouldForceSynthesis: true, reason: detail, events };
+    }
+    if (
+      !this.errorLoopWarned
+      && (
+        this.consecutiveFailures >= this.config.consecutiveErrorWarnThreshold
+        || maxSameErrorCount >= this.config.sameErrorWarnThreshold
+      )
+    ) {
+      this.errorLoopWarned = true;
+      const detail = maxSameErrorCount >= this.config.sameErrorWarnThreshold
+        ? `相同工具报错已重复 ${maxSameErrorCount} 次（${maxSameErrorSample}）`
+        : `已连续 ${this.consecutiveFailures} 次工具调用失败`;
+      emit("consecutive_error_loop", "steer_warning", detail);
+      return {
+        shouldForceSynthesis: false,
+        steeringWarning: `[系统纠偏提示] ${detail}。请立即停止盲目重试同一失败路径，先检查报错里的结构化原因/hint 更换替代方案；若属于环境或权限阻塞，请如实向用户汇报阻塞原因。`,
+        events,
+      };
+    }
+
+    // 2. Post-compaction canonical re-read threshold
     if (
       state.compactionCount > 0 &&
       state.repeatedPostCompactReads >= this.config.postCompactBreakThreshold &&
@@ -235,7 +364,7 @@ export class UniversalLoopBreaker {
       return { shouldForceSynthesis: true, reason: detail, events };
     }
 
-    // 2. Active-window duplicate count or rolling-window duplicate threshold
+    // 3. Active-window duplicate count or rolling-window duplicate threshold
     const dupSlice = this.window.slice(-this.config.dupWindowSize);
     const rollingDupCount = dupSlice.filter(e => e.wasDuplicate).length;
     if (state.activeDupCount >= this.config.activeDupBreakCount || rollingDupCount >= this.config.dupBreakThreshold) {
@@ -244,7 +373,7 @@ export class UniversalLoopBreaker {
       return { shouldForceSynthesis: true, reason: detail, events };
     }
 
-    // 3. Shared long command-prefix thrashing across recent shell calls
+    // 4. Shared long command-prefix thrashing across recent shell calls
     const shellCalls = this.window.filter(e => e.isShell && typeof e.rawShellCommand === "string").slice(-this.config.prefixWindowSize);
     if (shellCalls.length > 0) {
       const prefixBuckets = new Map<string, WindowEntry[]>();
@@ -303,11 +432,12 @@ export class UniversalLoopBreaker {
       }
     }
 
-    // 4. Low unique-target ratio across recent inspection / shell / script calls
+    // 5. Low unique-target ratio across recent inspection / shell / script calls
+    //    Epoch-scoped so multi-branch cherry-picks touching the same file across different branches stay healthy.
     const nonMetaCalls = this.window.filter(e => !e.isNonMutatingMeta);
     if (nonMetaCalls.length >= this.config.minCallsForTargetRatio) {
       const targetSlice = nonMetaCalls.slice(-this.config.minCallsForTargetRatio);
-      const uniqueTargets = new Set(targetSlice.map(e => `${e.toolName}::${e.targetKey}`));
+      const uniqueTargets = new Set(targetSlice.map(e => `${e.stateEpoch}::${e.toolName}::${e.targetKey}`));
       const ratio = uniqueTargets.size / targetSlice.length;
       if (ratio < this.config.minUniqueTargetRatio) {
         for (const id of state.batchToolCallIds) this.poisonedCallIds.add(id);
@@ -330,6 +460,33 @@ export class UniversalLoopBreaker {
     return { shouldForceSynthesis: false, events };
   }
 
+  /** Current workspace state-change epoch counter (monotonically increases on distinct successful mutations). */
+  getStateEpoch(): number {
+    return this.stateEpoch;
+  }
+
+  /** Assess recent rolling progress health for progress-aware adaptive budget extension. */
+  getProgressHealth(sinceToolIndex: number, sinceStateEpoch: number): LoopBreakerProgressHealth {
+    const recent = this.window.filter(e => !e.isNonMutatingMeta && e.atToolIndex > sinceToolIndex);
+    const sample = recent.length > 0 ? recent : this.window.filter(e => !e.isNonMutatingMeta);
+    const recentFailures = sample.filter(e => !e.succeeded).length;
+    const recentDuplicates = sample.filter(e => e.wasDuplicate).length;
+    const uniqueTargets = new Set(sample.map(e => `${e.stateEpoch}::${e.toolName}::${e.targetKey}`)).size;
+    const recentSteerWarnings = this.allEvents.filter(
+      ev => ev.atToolIndex > sinceToolIndex && ev.action === "steer_warning",
+    ).length;
+    return {
+      recentCalls: sample.length,
+      recentFailures,
+      consecutiveFailures: this.consecutiveFailures,
+      recentDuplicates,
+      uniqueTargets,
+      stateEpoch: this.stateEpoch,
+      stateEpochAdvancesSince: Math.max(0, this.stateEpoch - sinceStateEpoch),
+      recentSteerWarnings,
+    };
+  }
+
   /** Whether any tool_call_id in a compaction tail was flagged as duplicate or dead-prefix-poisoned. */
   isToolCallPoisoned(toolCallId: string): boolean {
     return this.poisonedCallIds.has(toolCallId);
@@ -340,6 +497,9 @@ export class UniversalLoopBreaker {
     this.window = [];
     this.prefixWarned = false;
     this.targetRatioWarned = false;
+    this.errorLoopWarned = false;
+    this.consecutiveFailures = 0;
+    this.lastMutationRawKey = null;
   }
 
   /** All loop-breaker events recorded during the run (for session telemetry). */

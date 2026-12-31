@@ -411,6 +411,7 @@ export class Orchestrator implements OrchestratorLike {
       onToolLifecycle: outer.onToolLifecycle,
       ...(typeof outerRec.onLoopBreaker === "function" ? { onLoopBreaker: outerRec.onLoopBreaker } : {}),
       ...(typeof outerRec.onCompactionRecord === "function" ? { onCompactionRecord: outerRec.onCompactionRecord } : {}),
+      ...(typeof outerRec.onBudgetExtended === "function" ? { onBudgetExtended: outerRec.onBudgetExtended } : {}),
       ...inheritHooks(outer),
     } as RunnerCallbacks;
   }

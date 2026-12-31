@@ -1,4 +1,4 @@
-﻿/**
+/**
  * @zero/agent-orchestrator -- provider-agnostic multi-agent orchestration core.
  */
 export { Orchestrator, type OrchestratorOpts } from "./orchestrator.js";
@@ -55,6 +55,7 @@ export type {
   RunRoleResult,
   OrchestrationEventNoDepth,
   RunBudgetPolicy,
+  BudgetExtensionEvent,
   LoopBreakerKind,
   LoopBreakerAction,
   LoopBreakerEvent,
